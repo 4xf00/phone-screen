@@ -23,6 +23,53 @@ def ink_bbox(img, bg):
     return diff.getbbox()
 
 
+def element_rects(orientation, lay, W, H):
+    """Approximate rectangle of every element, for overlap checks."""
+    out = []
+    for el in lay[orientation]['elements']:
+        etype = el.get('type')
+        if etype == 'digits':
+            text = R.resolve_tokens(el['value'], {'battery': 76})
+            maxw = el.get('max_width', int(W * 0.92))
+            cells, total, w, t, gap, cw = R.digits_metrics(
+                text, el.get('height', 700), el.get('weight', 700), maxw)
+            height = el.get('height', 700)
+            if total > maxw:
+                height = max(24, int(height * (maxw / float(total))))
+            out.append((el['id'], el['x'] - total / 2, el['y'], total, height))
+        elif etype == 'rect':
+            w = el.get('w', 800)
+            x0 = el['x'] - (w // 2 if el.get('align', 'center') == 'center' else 0)
+            out.append((el['id'], x0, el['y'], w, el.get('h', 4)))
+        elif etype == 'text':
+            f = R.load_font(el.get('font', 'sans'), el.get('size', 48))
+            bbox = f.getbbox(R.resolve_tokens(el['value'], {'battery': 76}))
+            wpx = bbox[2] - bbox[0]
+            align = el.get('align', 'center')
+            if align == 'center':
+                x0 = el['x'] - wpx / 2
+            elif align == 'left':
+                x0 = el['x']
+            else:
+                x0 = el['x'] - wpx
+            h = bbox[3] - bbox[1]
+            out.append((el['id'], x0, el['y'] - h / 2, wpx, h))
+    return out
+
+
+def overlaps(a, b):
+    """True when two rectangles intersect with more than a hair of area."""
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    ax1, ay1 = ax0 + aw, ay0 + ah
+    bx1, by1 = bx0 + bw, by0 + bh
+    ox = min(ax1, bx1) - max(ax0, bx0)
+    oy = min(ay1, by1) - max(ay0, by0)
+    if ox <= 2 or oy <= 2:
+        return 0
+    return ox * oy
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         ROOT, 'layouts', 'current.json')
@@ -94,6 +141,16 @@ def main():
                          el['y'] + el.get('h', 4)))
                 if left < 0 or right > W:
                     print('     !! rect runs off the canvas')
+                    problems += 1
+
+        # elements must not sit on top of each other
+        rects = element_rects(orient, lay, W, H)
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                area = overlaps(rects[i][1:], rects[j][1:])
+                if area:
+                    print('  !! "%s" and "%s" overlap by %d px^2'
+                          % (rects[i][0], rects[j][0], area))
                     problems += 1
 
     print()
