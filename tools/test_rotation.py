@@ -62,8 +62,11 @@ def main():
             px, py = orig_panel(rot, lx, ly)
             if tuple(res[py, px][:3]) != (i + 1,) * 3:
                 bad += 1
-            inv_lx, inv_lw = D.panel_to_logical_x(px, py, rot)
-            if inv_lx != lx or inv_lw != LX:
+            inv_lx, inv_ly, inv_lw, inv_lh = D.panel_to_logical_xy(px, py, rot)
+            if inv_lx != lx or inv_ly != ly or inv_lw != LX or inv_lh != LY:
+                bad += 1
+            inv_x2, inv_w2 = D.panel_to_logical_x(px, py, rot)
+            if inv_x2 != lx or inv_w2 != LX:
                 bad += 1
         status = 'OK' if bad == 0 else '%d MISMATCH' % bad
         print('ROT=%d  size=%s  mapping %s' % (rot, out.size, status))

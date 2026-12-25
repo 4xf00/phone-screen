@@ -7,7 +7,7 @@
 
 const SIZE = { portrait: [1080, 2160], landscape: [2160, 1080] };
 const SAFE_MARGIN = 28; // matches daemon.py SHIFT_RANGE
-const STORAGE_KEY = 'phoen-layout-v5';
+const STORAGE_KEY = 'phoen-layout-v7';
 
 const SWATCHES_FG = [
   '#edf3ff', '#f4f6fa', '#ffb04a', '#ff8c42',
@@ -25,6 +25,7 @@ const TYPE_LABEL = {
   calendar: '日历',
   weather: '天气',
   agents: '额度',
+  music: '音乐',
   progress: '进度',
   text: '文本',
   rect: '形状',
@@ -68,6 +69,12 @@ const WEATHER_STYLE_OPTS = [
   ['card', '卡片质感'],
   ['minimal', '极简无框'],
   ['glass', '半透磨砂'],
+];
+
+const MUSIC_STYLE_OPTS = [
+  ['vinyl', '黑胶唱盘'],
+  ['card', '专辑卡片'],
+  ['minimal', '极简声波'],
 ];
 
 const QUICK_CITIES = [
@@ -286,6 +293,7 @@ function ensureLayoutShape() {
   state.layout.screens.forEach((s, idx) => {
     if (!s.id) s.id = 'screen' + (idx + 1);
     if (!s.name) s.name = idx === 0 ? '主时钟' : ('第 ' + (idx + 1) + ' 屏');
+    if (s.refresh_seconds === undefined) s.refresh_seconds = 0;
     for (const o of ['portrait', 'landscape']) {
       if (!s[o]) s[o] = { background: '#06080d', elements: [] };
       if (!s[o].elements) s[o].elements = [];
@@ -690,6 +698,10 @@ function layerSummary(el) {
   }
   if (el.type === 'agents') {
     return `Omarchy AI 额度 · ${el.show_mode === 'remaining' ? '剩余' : '已用'}`;
+  }
+  if (el.type === 'music') {
+    const ms = MUSIC_STYLE_OPTS.find(([k]) => k === el.style);
+    return `音乐控制台 · ${ms ? ms[1] : '黑胶'}`;
   }
   if (el.type === 'progress') {
     const sh = PROGRESS_SHAPE_OPTS.find(([k]) => k === el.shape);
@@ -1396,6 +1408,45 @@ function renderProps() {
     c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
     propsEl.appendChild(c3);
 
+  } else if (el.type === 'music') {
+    const c1 = card('音乐控制样式 (ncm-cli + mpv)');
+    c1.appendChild(chipGroup('视觉风格', el, 'style', MUSIC_STYLE_OPTS, 3, true));
+    c1.appendChild(chipGroup('语言', el, 'lang',
+      [['zh', '中文'], ['en', 'English']], 2));
+    c1.appendChild(switchRow('显示音量调节条 (− / +)', el, 'show_volume'));
+    c1.appendChild(switchRow('显示「即将播放」队列', el, 'show_queue'));
+    const tip = document.createElement('div');
+    tip.className = 'empty-state';
+    tip.style.marginTop = '8px';
+    tip.innerHTML = '设备上直接点击<strong>播放/暂停、上一首、下一首、音量 −/+ 或进度条</strong>即可实时控乐；点击按钮以外的左/右区域仍正常切换屏幕。';
+    c1.appendChild(tip);
+    propsEl.appendChild(c1);
+
+    const c2 = card('位置与尺寸');
+    const xy = document.createElement('div');
+    xy.className = 'field row';
+    const ax = document.createElement('div');
+    ax.appendChild(field('X', numInput(el, 'x', 0, W)));
+    const ay = document.createElement('div');
+    ay.appendChild(field('Y', numInput(el, 'y', 0, H)));
+    xy.append(ax, ay);
+    c2.appendChild(xy);
+    c2.appendChild(sliderField('宽度 (px)', el, 'w', 380, W - 20, 10));
+    c2.appendChild(sliderField('高度 (px)', el, 'h', 320, H - 60, 10));
+    c2.appendChild(sliderField('卡片圆角', el, 'radius', 0, 64, 2));
+    propsEl.appendChild(c2);
+
+    const c3 = card('控制台配色');
+    c3.appendChild(colorField('主文字与图标色', el, 'color', SWATCHES_FG));
+    c3.appendChild(colorField('黑胶唱片/播放强调色', el, 'accent', SWATCHES_FG));
+    c3.appendChild(colorField('歌手与弱化色', el, 'muted_color', SWATCHES_FG));
+    if (el.style !== 'minimal') {
+      c3.appendChild(colorField('卡片底色', el, 'card_color', SWATCHES_BG));
+      c3.appendChild(colorField('卡片边框', el, 'border_color', SWATCHES_BG));
+    }
+    c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
+    propsEl.appendChild(c3);
+
   } else if (el.type === 'progress') {
     const c1 = card('进度样式与数据源');
     c1.appendChild(chipGroup('形态', el, 'shape', PROGRESS_SHAPE_OPTS, 3, true));
@@ -1532,6 +1583,9 @@ function renderCanvasProps() {
   };
   nameInp.onchange = () => pushHistory();
   c0.appendChild(field(`当前屏幕名称 (第 ${state.screenIndex + 1} 屏)`, nameInp));
+  c0.appendChild(chipGroup('当前屏刷新频率', scr, 'refresh_seconds', [
+    [0, '自动'], [1, '每秒'], [60, '每分钟'], [3600, '每小时'], [86400, '每天'],
+  ], 3));
   canvasPropsEl.appendChild(c0);
 
   const c1 = card(`背景氛围 (${scr.name} · ${state.orientation === 'portrait' ? '竖屏' : '横屏'})`);
@@ -1762,7 +1816,8 @@ function startDrag(ev, el, origBox, scale) {
       } else if (el.type === 'analog') {
         el.radius = Math.round(Math.max(80, Math.min(540, origR + Math.max(dx, dy) * 0.6)));
         dragHud.textContent = `半径 ${el.radius}px`;
-      } else if (el.type === 'calendar' || el.type === 'weather' || el.type === 'agents') {
+      } else if (el.type === 'calendar' || el.type === 'weather'
+                 || el.type === 'agents' || el.type === 'music') {
         el.w = Math.round(Math.max(320, Math.min(W - 20, origW + dx * 2)));
         el.h = Math.round(Math.max(260, Math.min(H - 40, origRectH + dy)));
         dragHud.textContent = `${TYPE_LABEL[el.type]} ${el.w} × ${el.h}`;
@@ -1906,6 +1961,18 @@ function addElement(type) {
       card_color: '#0e1420', border_color: '#1f2c42',
       ok_color: '#4fd1a5', warn_color: '#ffb04a', alert_color: '#ff5c6c',
       radius: 28, opacity: 1.0, visible: true,
+    };
+  } else if (type === 'music') {
+    const isLand = state.orientation === 'landscape';
+    el = {
+      id, type: 'music', style: 'vinyl',
+      x: Math.round(W / 2), y: isLand ? 95 : 155,
+      w: isLand ? 1980 : 950, h: isLand ? 885 : 1840,
+      lang: 'zh', align: 'center',
+      show_queue: true, show_volume: true,
+      color: '#edf3ff', accent: '#e63946', muted_color: '#7e90aa',
+      card_color: '#0e1420', border_color: '#1f2c44',
+      radius: 32, opacity: 1.0, visible: true,
     };
   } else if (type === 'progress') {
     el = {

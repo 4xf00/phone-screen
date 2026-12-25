@@ -19,6 +19,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from . import agents as AAPI
 from . import layout as L
+from . import music as MAPI
 from . import weather as WAPI
 
 FONT_DIR = os.environ.get(
@@ -33,8 +34,21 @@ _digits_cache = OrderedDict()
 _cal_cache = OrderedDict()
 _weather_cache = OrderedDict()
 _agents_cache = OrderedDict()
+_vinyl_cache = OrderedDict()
+_nebula_cache = OrderedDict()
 _icon_cache = OrderedDict()
 _CACHE_MAX = 16
+_CACHE_LIMITS = {
+    id(_bg_cache): 4,
+    id(_dial_cache): 4,
+    id(_digits_cache): 6,
+    id(_cal_cache): 2,
+    id(_weather_cache): 2,
+    id(_agents_cache): 2,
+    id(_vinyl_cache): 4,
+    id(_nebula_cache): 6,
+    id(_icon_cache): 16,
+}
 
 # 7-segment bitmaps
 SEG_ON = {
@@ -162,7 +176,8 @@ PANEL_W, PANEL_H = 1080, 2160
 def _cache_put(cache, key, val):
     cache[key] = val
     cache.move_to_end(key)
-    while len(cache) > _CACHE_MAX:
+    limit = _CACHE_LIMITS.get(id(cache), _CACHE_MAX)
+    while len(cache) > limit:
         cache.popitem(last=False)
 
 
@@ -2735,6 +2750,1155 @@ def _render_agents_layer(snap, now, w, h, style, show_mode, lang,
     return layer
 
 
+# ---------------------------------------------------------------------------
+# Music player widget (ncm-cli + mpv) with shared touch hitboxes
+# ---------------------------------------------------------------------------
+
+def _truncate_text(font, text, max_w):
+    if not text:
+        return ''
+    try:
+        if font.getlength(text) <= max_w:
+            return text
+    except Exception:
+        bb = font.getbbox(text)
+        if (bb[2] - bb[0]) <= max_w:
+            return text
+    ell = '…'
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = text[:mid].rstrip() + ell
+        try:
+            w = font.getlength(cand)
+        except Exception:
+            bb = font.getbbox(cand)
+            w = bb[2] - bb[0]
+        if w <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo].rstrip() + ell) if lo > 0 else ell
+
+
+def _fit_cjk_font(text, max_w, sizes):
+    for sz in sizes:
+        f = load_font('cjk', sz)
+        try:
+            tw = f.getlength(text)
+        except Exception:
+            bb = f.getbbox(text)
+            tw = bb[2] - bb[0]
+        if tw <= max_w:
+            return f, text
+    f = load_font('cjk', sizes[-1])
+    return f, _truncate_text(f, text, max_w)
+
+
+def _music_geom(el):
+    """Single source of truth for Music widget layout & touch hitboxes."""
+    w = max(360, int(round(el.get('w', 950))))
+    h = max(320, int(round(el.get('h', 1765))))
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = float(el['x'])
+    elif align == 'right':
+        x0 = float(el['x'] - w)
+    else:
+        x0 = float(el['x'] - w * 0.5)
+    y0 = float(el['y'])
+
+    style = el.get('style', 'vinyl')
+    show_queue = bool(el.get('show_queue', True))
+    show_volume = bool(el.get('show_volume', True))
+    is_landscape = w >= h * 1.25
+
+    hdr_h = max(56, min(80, int(round(h * 0.068))))
+    body_y0 = hdr_h + 12
+    body_h = max(200, h - body_y0)
+    gap = max(20, int(round(min(w, h) * 0.028)))
+
+    g = {
+        'x0': x0, 'y0': y0, 'w': w, 'h': h,
+        'is_landscape': is_landscape,
+        'style': style,
+        'show_queue': show_queue,
+        'show_volume': show_volume,
+        'hdr_h': hdr_h,
+        'body_y0': body_y0,
+        'body_h': body_h,
+        'gap': gap,
+    }
+
+    if is_landscape:
+        left_w = int(round((w - gap) * 0.39))
+        right_x0 = left_w + gap
+        right_w = w - right_x0
+        g['left_box'] = (1, body_y0, left_w - 1, h - 2)
+        g['right_box'] = (right_x0, body_y0, w - 2, h - 2)
+
+        # Left column: vinyl / artwork + optional compact Up Next list
+        q_area_h = int(round(body_h * 0.25)) if show_queue else 0
+        art_h = body_h - q_area_h
+        g['art_cx'] = left_w * 0.5
+        g['art_cy'] = body_y0 + art_h * 0.50
+        g['art_r'] = int(round(min(left_w * 0.37, art_h * 0.41)))
+        if show_queue:
+            g['queue_box'] = (1, body_y0 + art_h, left_w - 1, h - 2)
+
+        # Right column: title/artist + progress scrubber + transport + volume
+        pad_x = max(44, int(round(right_w * 0.06)))
+        rx0 = right_x0 + pad_x
+        rx1 = w - 2 - pad_x
+        rcx = (rx0 + rx1) * 0.5
+        rw = rx1 - rx0
+
+        g['title_x'] = rx0
+        g['title_max_w'] = rw
+        g['title_align'] = 'lm'
+        g['title_y'] = body_y0 + int(round(body_h * 0.145))
+        g['artist_y'] = body_y0 + int(round(body_h * 0.255))
+
+        g['prog_x0'] = rx0
+        g['prog_x1'] = rx1
+        g['prog_cy'] = body_y0 + int(round(body_h * 0.415))
+        g['prog_h'] = max(10, int(round(body_h * 0.017)))
+
+        btn_cy = body_y0 + int(round(body_h * (0.64 if show_volume else 0.72)))
+        big_r = max(54, min(82, int(round(body_h * 0.098))))
+        sm_r = max(42, min(62, int(round(big_r * 0.76))))
+        btn_dx = max(big_r + sm_r + 54, min(250, int(round(rw * 0.23))))
+        g['btn_cy'] = btn_cy
+        g['btn_big_r'] = big_r
+        g['btn_sm_r'] = sm_r
+        g['btn_toggle'] = (rcx, btn_cy)
+        g['btn_prev'] = (rcx - btn_dx, btn_cy)
+        g['btn_next'] = (rcx + btn_dx, btn_cy)
+
+        if show_volume:
+            vol_cy = body_y0 + int(round(body_h * 0.875))
+            vb_w = max(84, min(110, int(round(rw * 0.105))))
+            vb_h = max(60, min(78, int(round(body_h * 0.092))))
+            g['vol_cy'] = vol_cy
+            g['vol_down'] = (rx0, vol_cy - vb_h * 0.5, rx0 + vb_w, vol_cy + vb_h * 0.5)
+            g['vol_up'] = (rx1 - vb_w, vol_cy - vb_h * 0.5, rx1, vol_cy + vb_h * 0.5)
+            g['vol_bar_x0'] = rx0 + vb_w + 30
+            g['vol_bar_x1'] = rx1 - vb_w - 118
+    else:
+        # Portrait vertical layout: main player card + optional Up Next card below
+        q_h = int(round(body_h * 0.235)) if show_queue else 0
+        main_h = body_h - (q_h + gap if show_queue else 0)
+        g['main_box'] = (1, body_y0, w - 2, body_y0 + main_h)
+        if show_queue:
+            g['queue_box'] = (1, body_y0 + main_h + gap, w - 2, h - 2)
+
+        pad_x = max(44, int(round(w * 0.068)))
+        px0 = pad_x
+        px1 = w - pad_x
+        cx = w * 0.5
+        pw = px1 - px0
+
+        if style == 'minimal':
+            g['art_cx'] = cx
+            g['art_cy'] = body_y0 + int(round(main_h * 0.12))
+            g['art_r'] = int(round(min(w * 0.12, main_h * 0.08)))
+            t_frac = 0.285
+            a_frac = 0.365
+            p_frac = 0.50
+            b_frac = 0.70 if show_volume else 0.76
+            v_frac = 0.895
+        else:
+            art_frac = 0.245
+            g['art_cx'] = cx
+            g['art_cy'] = body_y0 + int(round(main_h * art_frac))
+            g['art_r'] = int(round(min(w * 0.26, main_h * 0.185)))
+            t_frac = 0.495
+            a_frac = 0.560
+            p_frac = 0.655
+            b_frac = 0.790 if show_volume else 0.835
+            v_frac = 0.922
+
+        g['title_x'] = cx
+        g['title_max_w'] = pw
+        g['title_align'] = 'mm'
+        g['title_y'] = body_y0 + int(round(main_h * t_frac))
+        g['artist_y'] = body_y0 + int(round(main_h * a_frac))
+
+        g['prog_x0'] = px0
+        g['prog_x1'] = px1
+        g['prog_cy'] = body_y0 + int(round(main_h * p_frac))
+        g['prog_h'] = max(10, int(round(main_h * 0.010)))
+
+        btn_cy = body_y0 + int(round(main_h * b_frac))
+        big_r = max(56, min(80, int(round(w * 0.082))))
+        sm_r = max(44, min(60, int(round(big_r * 0.76))))
+        btn_dx = max(big_r + sm_r + 56, min(250, int(round(pw * 0.285))))
+        g['btn_cy'] = btn_cy
+        g['btn_big_r'] = big_r
+        g['btn_sm_r'] = sm_r
+        g['btn_toggle'] = (cx, btn_cy)
+        g['btn_prev'] = (cx - btn_dx, btn_cy)
+        g['btn_next'] = (cx + btn_dx, btn_cy)
+
+        if show_volume:
+            vol_cy = body_y0 + int(round(main_h * v_frac))
+            vb_w = max(84, min(108, int(round(pw * 0.12))))
+            vb_h = max(62, min(78, int(round(main_h * 0.058))))
+            g['vol_cy'] = vol_cy
+            g['vol_down'] = (px0, vol_cy - vb_h * 0.5, px0 + vb_w, vol_cy + vb_h * 0.5)
+            g['vol_up'] = (px1 - vb_w, vol_cy - vb_h * 0.5, px1, vol_cy + vb_h * 0.5)
+            g['vol_bar_x0'] = px0 + vb_w + 26
+            g['vol_bar_x1'] = px1 - vb_w - 110
+
+    return g
+
+
+def music_hit_zones(el, orientation=None):
+    """Return logical-canvas touch hitboxes for a music widget.
+
+    Keys: 'prev', 'toggle', 'next', 'seek', 'seek_track', and (if volume
+    enabled) 'vol_down', 'vol_up'. Each rect is [x0, y0, x1, y1].
+    """
+    g = _music_geom(el)
+    ox, oy = g['x0'], g['y0']
+    pad = 16
+    big_r = g['btn_big_r'] + pad
+    sm_r = g['btn_sm_r'] + pad
+
+    def _circle_box(center, r):
+        return [ox + center[0] - r, oy + center[1] - r,
+                ox + center[0] + r, oy + center[1] + r]
+
+    zones = {
+        'toggle': _circle_box(g['btn_toggle'], big_r),
+        'prev': _circle_box(g['btn_prev'], sm_r),
+        'next': _circle_box(g['btn_next'], sm_r),
+        'seek': [
+            ox + g['prog_x0'] - 16,
+            oy + g['prog_cy'] - 44,
+            ox + g['prog_x1'] + 16,
+            oy + g['prog_cy'] + 44,
+        ],
+        'seek_track': [ox + g['prog_x0'], ox + g['prog_x1']],
+    }
+    if g['show_volume']:
+        vd = g['vol_down']
+        vu = g['vol_up']
+        vp = 14
+        zones['vol_down'] = [ox + vd[0] - vp, oy + vd[1] - vp,
+                             ox + vd[2] + vp, oy + vd[3] + vp]
+        zones['vol_up'] = [ox + vu[0] - vp, oy + vu[1] - vp,
+                           ox + vu[2] + vp, oy + vu[3] + vp]
+    return zones
+
+
+def _get_vinyl_sprite(radius, accent_rgb, playing):
+    """Render and cache a crisp 2x anti-aliased vinyl turntable disc."""
+    r = max(48, int(round(radius)))
+    key = (r, accent_rgb, bool(playing))
+    if key in _vinyl_cache:
+        _vinyl_cache.move_to_end(key)
+        return _vinyl_cache[key]
+
+    pad = max(24, int(round(r * 0.16)))
+    dim = (r + pad) * 2
+    ss = 2
+    sdim = dim * ss
+    sr = r * ss
+    scx = sdim * 0.5
+    scy = sdim * 0.5
+
+    img = Image.new('RGBA', (sdim, sdim), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    # Soft ambient halo when playing
+    if playing:
+        halo = Image.new('RGBA', (sdim, sdim), (0, 0, 0, 0))
+        hd = ImageDraw.Draw(halo)
+        hr = sr * 1.04
+        hd.ellipse((scx - hr, scy - hr, scx + hr, scy + hr),
+                   fill=rgba(accent_rgb, 0.24))
+        halo = halo.filter(ImageFilter.GaussianBlur(radius=max(6, sr * 0.08)))
+        img = Image.alpha_composite(img, halo)
+        d = ImageDraw.Draw(img)
+
+    # Outer metallic rim + deep vinyl platter
+    d.ellipse((scx - sr, scy - sr, scx + sr, scy + sr),
+              fill=(13, 16, 23, 255),
+              outline=rgba(accent_rgb if playing else (48, 60, 82),
+                           0.72 if playing else 0.65),
+              width=max(3, int(round(sr * 0.016))))
+
+    inner_r = sr * 0.945
+    d.ellipse((scx - inner_r, scy - inner_r, scx + inner_r, scy + inner_r),
+              fill=(10, 12, 18, 255))
+
+    # Concentric micro-grooves
+    n_grooves = 15
+    for i in range(n_grooves):
+        frac = 0.42 + (i / float(n_grooves - 1)) * 0.49
+        gr = sr * frac
+        shade = 34 if (i % 3 == 0) else 22
+        d.ellipse((scx - gr, scy - gr, scx + gr, scy + gr),
+                  outline=(shade, shade + 6, shade + 14, 165),
+                  width=max(1, int(round(sr * 0.0045))))
+
+    # Subtle opposing vinyl specular light arcs
+    for start_deg, end_deg in ((210, 248), (30, 68)):
+        for frac, alpha in ((0.84, 0.14), (0.72, 0.11), (0.58, 0.09)):
+            ar = sr * frac
+            d.arc((scx - ar, scy - ar, scx + ar, scy + ar),
+                  start=start_deg, end=end_deg,
+                  fill=(235, 242, 255, int(255 * alpha)),
+                  width=max(3, int(round(sr * 0.032))))
+
+    # Center crimson/accent record label
+    lbl_r = sr * 0.34
+    lbl_rgb = accent_rgb if playing else blend_rgb(accent_rgb, (36, 44, 58), 0.55)
+    d.ellipse((scx - lbl_r, scy - lbl_r, scx + lbl_r, scy + lbl_r),
+              fill=rgba(lbl_rgb, 1.0),
+              outline=(255, 255, 255, 65),
+              width=max(2, int(round(sr * 0.010))))
+
+    lbl_in = sr * 0.255
+    d.ellipse((scx - lbl_in, scy - lbl_in, scx + lbl_in, scy + lbl_in),
+              outline=(255, 255, 255, 90),
+              width=max(2, int(round(sr * 0.006))))
+
+    # White collar + dark spindle hole
+    col_r = sr * 0.105
+    d.ellipse((scx - col_r, scy - col_r, scx + col_r, scy + col_r),
+              fill=(242, 246, 252, 235))
+    hole_r = sr * 0.056
+    d.ellipse((scx - hole_r, scy - hole_r, scx + hole_r, scy + hole_r),
+              fill=(10, 12, 18, 255))
+
+    # Sleek minimalist tonearm on top-right rim (engaged when playing, parked when paused)
+    piv_x = scx + sr * 0.86
+    piv_y = scy - sr * 0.82
+    piv_r = sr * 0.095
+    if playing:
+        arm_x = scx + sr * 0.56
+        arm_y = scy + sr * 0.22
+        head_x = scx + sr * 0.45
+        head_y = scy + sr * 0.35
+    else:
+        arm_x = scx + sr * 0.94
+        arm_y = scy + sr * 0.18
+        head_x = scx + sr * 0.92
+        head_y = scy + sr * 0.34
+
+    arm_w = max(4, int(round(sr * 0.026)))
+    d.line([(piv_x, piv_y), (arm_x, arm_y), (head_x, head_y)],
+           fill=(195, 206, 224, 225), width=arm_w, joint='curve')
+    d.ellipse((piv_x - piv_r, piv_y - piv_r, piv_x + piv_r, piv_y + piv_r),
+              fill=(34, 42, 56, 255),
+              outline=(170, 184, 206, 210),
+              width=max(2, int(round(sr * 0.012))))
+    d.ellipse((piv_x - piv_r * 0.36, piv_y - piv_r * 0.36,
+               piv_x + piv_r * 0.36, piv_y + piv_r * 0.36),
+              fill=rgba(accent_rgb if playing else (110, 124, 148), 1.0))
+
+    # Headshell tip
+    hs_r = sr * 0.036
+    d.ellipse((head_x - hs_r, head_y - hs_r, head_x + hs_r, head_y + hs_r),
+              fill=rgba(accent_rgb if playing else (140, 154, 176), 1.0))
+
+    out = img.resize((dim, dim), Image.LANCZOS)
+    _cache_put(_vinyl_cache, key, out)
+    return out
+
+
+def _draw_play_icon(d, cx, cy, sz, fill):
+    # Optical right shift for triangle center of mass
+    ox = sz * 0.09
+    pts = [
+        (cx - sz * 0.36 + ox, cy - sz * 0.44),
+        (cx + sz * 0.46 + ox, cy),
+        (cx - sz * 0.36 + ox, cy + sz * 0.44),
+    ]
+    d.polygon(pts, fill=fill)
+
+
+def _draw_pause_icon(d, cx, cy, sz, fill):
+    bw = max(5, int(round(sz * 0.24)))
+    bh = max(14, int(round(sz * 0.84)))
+    gap = max(5, int(round(sz * 0.16)))
+    rad = max(2, bw // 2)
+    d.rounded_rectangle((cx - gap - bw, cy - bh * 0.5, cx - gap, cy + bh * 0.5),
+                        radius=rad, fill=fill)
+    d.rounded_rectangle((cx + gap, cy - bh * 0.5, cx + gap + bw, cy + bh * 0.5),
+                        radius=rad, fill=fill)
+
+
+def _draw_skip_icon(d, cx, cy, sz, fill, direction=1):
+    # direction: -1 for prev (|<), +1 for next (>|)
+    bar_w = max(4, int(round(sz * 0.14)))
+    bh = sz * 0.72
+    tri_w = sz * 0.48
+    rad = max(2, bar_w // 2)
+    if direction < 0:
+        bx0 = cx - sz * 0.36
+        d.rounded_rectangle((bx0, cy - bh * 0.5, bx0 + bar_w, cy + bh * 0.5),
+                            radius=rad, fill=fill)
+        tx_tip = bx0 + bar_w + 3
+        tx_base = tx_tip + tri_w
+        d.polygon([(tx_tip, cy), (tx_base, cy - bh * 0.5), (tx_base, cy + bh * 0.5)],
+                  fill=fill)
+    else:
+        bx1 = cx + sz * 0.36
+        bx0 = bx1 - bar_w
+        d.rounded_rectangle((bx0, cy - bh * 0.5, bx1, cy + bh * 0.5),
+                            radius=rad, fill=fill)
+        tx_tip = bx0 - 3
+        tx_base = tx_tip - tri_w
+        d.polygon([(tx_tip, cy), (tx_base, cy - bh * 0.5), (tx_base, cy + bh * 0.5)],
+                  fill=fill)
+
+
+def _draw_plus_minus(d, cx, cy, sz, fill, is_plus=False):
+    t = max(4, int(round(sz * 0.16)))
+    half = sz * 0.44
+    r = max(2, t // 2)
+    d.rounded_rectangle((cx - half, cy - t * 0.5, cx + half, cy + t * 0.5),
+                        radius=r, fill=fill)
+    if is_plus:
+        d.rounded_rectangle((cx - t * 0.5, cy - half, cx + t * 0.5, cy + half),
+                            radius=r, fill=fill)
+
+
+def _draw_speaker_icon(d, cx, cy, sz, fill, muted=False):
+    # Left rectangle + flared cone
+    s = sz * 0.5
+    d.polygon([
+        (cx - s * 0.85, cy - s * 0.34),
+        (cx - s * 0.35, cy - s * 0.34),
+        (cx + s * 0.18, cy - s * 0.82),
+        (cx + s * 0.18, cy + s * 0.82),
+        (cx - s * 0.35, cy + s * 0.34),
+        (cx - s * 0.85, cy + s * 0.34),
+    ], fill=fill)
+    if muted:
+        d.line([(cx + s * 0.38, cy - s * 0.34), (cx + s * 0.92, cy + s * 0.34)],
+               fill=fill, width=max(2, int(round(sz * 0.10))))
+        d.line([(cx + s * 0.92, cy - s * 0.34), (cx + s * 0.38, cy + s * 0.34)],
+               fill=fill, width=max(2, int(round(sz * 0.10))))
+    else:
+        lw = max(2, int(round(sz * 0.09)))
+        for k in (0.48, 0.85):
+            ar = s * k
+            d.arc((cx + s * 0.05 - ar, cy - ar, cx + s * 0.05 + ar, cy + ar),
+                  start=-48, end=48, fill=fill, width=lw)
+
+
+def _draw_music_note(d, cx, cy, sz, fill):
+    # Crisp vector beamed eighth notes
+    s = sz * 0.5
+    rw = s * 0.34
+    rh = s * 0.24
+    lw = max(4, int(round(sz * 0.095)))
+    # Two stems
+    x1 = cx - s * 0.34
+    x2 = cx + s * 0.42
+    y_top1 = cy - s * 0.62
+    y_top2 = cy - s * 0.82
+    y_bot1 = cy + s * 0.52
+    y_bot2 = cy + s * 0.34
+    d.line([(x1 + rw * 0.7, y_bot1), (x1 + rw * 0.7, y_top1)], fill=fill, width=lw)
+    d.line([(x2 + rw * 0.7, y_bot2), (x2 + rw * 0.7, y_top2)], fill=fill, width=lw)
+    # Beam
+    d.polygon([
+        (x1 + rw * 0.7 - lw * 0.5, y_top1),
+        (x2 + rw * 0.7 + lw * 0.5, y_top2),
+        (x2 + rw * 0.7 + lw * 0.5, y_top2 + lw * 1.65),
+        (x1 + rw * 0.7 - lw * 0.5, y_top1 + lw * 1.65),
+    ], fill=fill)
+    # Note heads
+    d.ellipse((x1 - rw, y_bot1 - rh, x1 + rw, y_bot1 + rh), fill=fill)
+    d.ellipse((x2 - rw, y_bot2 - rh, x2 + rw, y_bot2 + rh), fill=fill)
+
+
+def _draw_soundwave(d, cx, cy, width, height, accent_rgb, muted_rgb, playing):
+    bars = 15
+    gap = max(6, int(round(width / (bars * 2.4))))
+    bw = max(5, int(round((width - gap * (bars - 1)) / float(bars))))
+    tot = bars * bw + (bars - 1) * gap
+    sx = cx - tot * 0.5
+    pattern = (0.28, 0.52, 0.82, 0.46, 0.94, 0.68, 0.38, 1.0,
+               0.62, 0.86, 0.48, 0.76, 0.40, 0.56, 0.26)
+    for i in range(bars):
+        amp = pattern[i % len(pattern)] if playing else 0.20
+        bh = max(bw, int(round(height * amp)))
+        bx = sx + i * (bw + gap)
+        col = rgba(accent_rgb, 0.92 if (i % 2 == 0) else 0.72) if playing else rgba(muted_rgb, 0.40)
+        d.rounded_rectangle((bx, cy - bh * 0.5, bx + bw, cy + bh * 0.5),
+                            radius=bw // 2, fill=col)
+
+
+def _draw_music_element(img, el, ctx):
+    g = _music_geom(el)
+    w, h = g['w'], g['h']
+    style = g['style']
+    lang = el.get('lang', 'zh')
+    color = hex_to_rgb(el.get('color'), (237, 243, 255))
+    accent = hex_to_rgb(el.get('accent'), (230, 57, 70))
+    muted_rgb = hex_to_rgb(el.get('muted_color'), (126, 144, 170))
+    card_rgb = hex_to_rgb(el.get('card_color'), (14, 20, 32))
+    border_rgb = hex_to_rgb(el.get('border_color'), (31, 44, 68))
+    rad = max(0, int(round(el.get('radius', 30) or 0)))
+    opacity = float(el.get('opacity', 1.0))
+
+    st = ctx.get('music_override') or MAPI.get_music_state(
+        allow_demo=bool(ctx.get('music_allow_demo', True)))
+    status = st.get('status') or 'stopped'
+    playing = (status == 'playing')
+    track = (st.get('track') or '').strip()
+    artist = (st.get('artist') or '').strip()
+    if not track:
+        track = '未在播放' if lang == 'zh' else 'Not Playing'
+    if not artist:
+        if status == 'stopped':
+            artist = '点击播放键恢复网易云音乐' if lang == 'zh' else 'Tap play to resume'
+        else:
+            artist = '网易云音乐' if lang == 'zh' else 'NetEase Cloud Music'
+
+    pos = float(st.get('position') or 0.0)
+    dur = float(st.get('duration') or 0.0)
+    frac = max(0.0, min(1.0, (pos / dur) if dur > 0 else 0.0))
+    vol = max(0, min(100, int(st.get('volume') if st.get('volume') is not None else 70)))
+    cur_idx = int(st.get('current_index', -1))
+    q_len = int(st.get('queue_len', 0))
+    up_next = list(st.get('up_next') or [])
+    hint = (st.get('hint') or '').strip()
+
+    layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    # 1. Top header bar
+    hdr_h = g['hdr_h']
+    hdr_cy = hdr_h * 0.46
+    f_hdr = load_font('cjk' if lang == 'zh' else 'bold',
+                      max(28, min(42, int(round(hdr_h * 0.56)))))
+    f_meta = load_font('cjk' if lang == 'zh' else 'mono',
+                       max(20, min(28, int(round(hdr_h * 0.36)))))
+
+    dot_r = 8
+    dot_col = rgba(accent, 1.0) if playing else rgba(muted_rgb, 0.55)
+    d.ellipse((10, hdr_cy - dot_r, 10 + dot_r * 2, hdr_cy + dot_r), fill=dot_col)
+
+    if status == 'playing':
+        hdr_txt = '正在播放' if lang == 'zh' else 'NOW PLAYING'
+    elif status == 'paused':
+        hdr_txt = '已暂停' if lang == 'zh' else 'PAUSED'
+    else:
+        hdr_txt = '音乐控制' if lang == 'zh' else 'MUSIC PLAYER'
+    d.text((38, hdr_cy), hdr_txt, font=f_hdr, fill=rgba(color, 1.0), anchor='lm')
+
+    meta_parts = []
+    if hint:
+        meta_parts.append(hint)
+    if q_len > 0 and cur_idx >= 0:
+        meta_parts.append('%d / %d' % (cur_idx + 1, q_len))
+    if st.get('demo'):
+        meta_parts.append('预览数据' if lang == 'zh' else 'PREVIEW')
+    else:
+        meta_parts.append('NCM · MPV')
+    if meta_parts:
+        m_col = rgba(accent, 0.96) if hint else rgba(muted_rgb, 0.92)
+        d.text((w - 10, hdr_cy), '   ·   '.join(meta_parts), font=f_meta,
+               fill=m_col, anchor='rm')
+
+    # 2. Card frames
+    def _draw_card(box):
+        if style == 'minimal':
+            d.rounded_rectangle(box, radius=rad,
+                                outline=rgba(border_rgb, 0.55), width=2)
+        else:
+            d.rounded_rectangle(box, radius=rad,
+                                fill=rgba(card_rgb, 0.96),
+                                outline=rgba(border_rgb, 0.92), width=2)
+
+    if g['is_landscape']:
+        _draw_card(g['left_box'])
+        _draw_card(g['right_box'])
+    else:
+        _draw_card(g['main_box'])
+        if g['show_queue'] and 'queue_box' in g:
+            _draw_card(g['queue_box'])
+
+    # 3. Artwork / Vinyl / Soundwave
+    acx, acy, ar = g['art_cx'], g['art_cy'], g['art_r']
+    if style == 'vinyl':
+        vinyl = _get_vinyl_sprite(ar, accent, playing)
+        vw, vh = vinyl.size
+        layer.alpha_composite(vinyl, (int(round(acx - vw * 0.5)),
+                                      int(round(acy - vh * 0.5))))
+    elif style == 'card':
+        tile = (acx - ar, acy - ar, acx + ar, acy + ar)
+        tile_bg = blend_rgb(card_rgb, accent, 0.16 if playing else 0.06)
+        d.rounded_rectangle(tile, radius=max(18, int(round(ar * 0.18))),
+                            fill=rgba(tile_bg, 1.0),
+                            outline=rgba(accent if playing else border_rgb, 0.65),
+                            width=3)
+        _draw_music_note(d, acx, acy - ar * 0.10, ar * 0.85,
+                         rgba(accent if playing else muted_rgb, 0.95))
+        _draw_soundwave(d, acx, acy + ar * 0.58, ar * 1.15, ar * 0.26,
+                        accent, muted_rgb, playing)
+    else:
+        # minimal style: sleek soundwave emblem
+        sw_w = (g['left_box'][2] - g['left_box'][0]) * 0.72 if g['is_landscape'] else g['w'] * 0.62
+        sw_h = max(48, min(110, ar * 1.2))
+        _draw_soundwave(d, acx, acy, sw_w, sw_h, accent, muted_rgb, playing)
+
+    # 4. Track Title & Artist
+    t_sizes = (58, 50, 44, 38) if g['is_landscape'] else (54, 46, 40, 35)
+    f_track, track_txt = _fit_cjk_font(track, g['title_max_w'], t_sizes)
+    d.text((g['title_x'], g['title_y']), track_txt, font=f_track,
+           fill=rgba(color, 1.0), anchor=g['title_align'])
+
+    a_sz = 34 if g['is_landscape'] else 32
+    f_artist = load_font('cjk', a_sz)
+    artist_txt = _truncate_text(f_artist, artist, g['title_max_w'])
+    d.text((g['title_x'], g['artist_y']), artist_txt, font=f_artist,
+           fill=rgba(muted_rgb, 0.96), anchor=g['title_align'])
+
+    # 5. Progress scrubber bar + timestamps
+    px0, px1 = g['prog_x0'], g['prog_x1']
+    pcy, ph = g['prog_cy'], g['prog_h']
+    prad = max(4, ph // 2)
+    track_col = blend_rgb(card_rgb, border_rgb, 0.9)
+    d.rounded_rectangle((px0, pcy - ph * 0.5, px1, pcy + ph * 0.5),
+                        radius=prad, fill=rgba(track_col, 1.0))
+
+    fill_x = px0 + (px1 - px0) * frac
+    if fill_x > px0 + prad:
+        d.rounded_rectangle((px0, pcy - ph * 0.5, fill_x, pcy + ph * 0.5),
+                            radius=prad, fill=rgba(accent, 1.0))
+    thumb_r = max(11, int(round(ph * 1.05)))
+    d.ellipse((fill_x - thumb_r, pcy - thumb_r, fill_x + thumb_r, pcy + thumb_r),
+              fill=rgba(color, 1.0), outline=rgba(accent, 1.0), width=4)
+
+    f_time = load_font('mono', 26 if g['is_landscape'] else 25)
+    ty = pcy + thumb_r + 22
+    d.text((px0, ty), MAPI.format_time(pos), font=f_time,
+           fill=rgba(muted_rgb, 0.95), anchor='lm')
+    d.text((px1, ty), MAPI.format_time(dur) if dur > 0 else '--:--',
+           font=f_time, fill=rgba(muted_rgb, 0.95), anchor='rm')
+
+    # 6. Transport buttons (Prev / Play-Pause / Next)
+    btn_fill = blend_rgb(card_rgb, (255, 255, 255), 0.06)
+    btn_border = blend_rgb(border_rgb, (255, 255, 255), 0.14)
+    sm_r = g['btn_sm_r']
+    big_r = g['btn_big_r']
+
+    for key, direction in (('btn_prev', -1), ('btn_next', 1)):
+        bx, by = g[key]
+        d.ellipse((bx - sm_r, by - sm_r, bx + sm_r, by + sm_r),
+                  fill=rgba(btn_fill, 1.0), outline=rgba(btn_border, 0.95), width=2)
+        _draw_skip_icon(d, bx, by, sm_r * 0.92, rgba(color, 0.96), direction=direction)
+
+    tcx, tcy = g['btn_toggle']
+    # Soft accent outer ring on main Play/Pause button
+    d.ellipse((tcx - big_r - 8, tcy - big_r - 8, tcx + big_r + 8, tcy + big_r + 8),
+              fill=rgba(accent, 0.18 if playing else 0.10))
+    d.ellipse((tcx - big_r, tcy - big_r, tcx + big_r, tcy + big_r),
+              fill=rgba(accent, 1.0))
+    # Choose crisp high-contrast glyph color against accent luminance
+    lum = 0.299 * accent[0] + 0.587 * accent[1] + 0.114 * accent[2]
+    glyph_col = (12, 16, 24, 255) if lum > 155 else (250, 252, 255, 255)
+    if playing:
+        _draw_pause_icon(d, tcx, tcy, big_r * 0.88, glyph_col)
+    else:
+        _draw_play_icon(d, tcx, tcy, big_r * 0.92, glyph_col)
+
+    # 7. Volume controls
+    if g['show_volume']:
+        vcy = g['vol_cy']
+        vd = g['vol_down']
+        vu = g['vol_up']
+        vrad = max(14, int(round((vd[3] - vd[1]) * 0.34)))
+        d.rounded_rectangle(vd, radius=vrad, fill=rgba(btn_fill, 1.0),
+                            outline=rgba(btn_border, 0.92), width=2)
+        d.rounded_rectangle(vu, radius=vrad, fill=rgba(btn_fill, 1.0),
+                            outline=rgba(btn_border, 0.92), width=2)
+        _draw_plus_minus(d, (vd[0] + vd[2]) * 0.5, vcy, 30, rgba(color, 0.95), is_plus=False)
+        _draw_plus_minus(d, (vu[0] + vu[2]) * 0.5, vcy, 30, rgba(color, 0.95), is_plus=True)
+
+        # Speaker icon + volume bar + percentage
+        spk_x = g['vol_bar_x0'] + 10
+        _draw_speaker_icon(d, spk_x, vcy, 32, rgba(muted_rgb, 0.95), muted=(vol == 0))
+        bx0 = spk_x + 34
+        bx1 = g['vol_bar_x1']
+        vh = 10
+        if bx1 > bx0 + 20:
+            d.rounded_rectangle((bx0, vcy - vh * 0.5, bx1, vcy + vh * 0.5),
+                                radius=vh // 2, fill=rgba(track_col, 1.0))
+            vfx = bx0 + (bx1 - bx0) * (vol / 100.0)
+            if vfx > bx0 + 4:
+                d.rounded_rectangle((bx0, vcy - vh * 0.5, vfx, vcy + vh * 0.5),
+                                    radius=vh // 2, fill=rgba(color, 0.86))
+        f_vol = load_font('mono_bold', 28)
+        d.text((vu[0] - 22, vcy), '%d%%' % vol, font=f_vol,
+               fill=rgba(color, 0.92), anchor='rm')
+
+    # 8. Up Next queue list
+    if g['show_queue'] and 'queue_box' in g:
+        qb = g['queue_box']
+        qx0, qy0, qx1, qy1 = qb
+        q_pad = 36 if not g['is_landscape'] else 30
+        qh = qy1 - qy0
+        qw = qx1 - qx0
+
+        if g['is_landscape']:
+            # Subtle divider inside left column
+            d.line([(qx0 + q_pad, qy0 + 4), (qx1 - q_pad, qy0 + 4)],
+                   fill=rgba(border_rgb, 0.85), width=2)
+            f_qlbl = load_font('cjk' if lang == 'zh' else 'bold', 22)
+            lbl = '即将播放' if lang == 'zh' else 'UP NEXT'
+            d.text((qx0 + q_pad, qy0 + 28), lbl, font=f_qlbl,
+                   fill=rgba(muted_rgb, 0.9), anchor='lm')
+            max_items = 2
+            list_y0 = qy0 + 54
+            row_h = max(36, (qy1 - list_y0 - 12) / float(max_items))
+            f_qt = load_font('cjk', 25)
+            f_qi = load_font('mono', 21)
+        else:
+            f_qlbl = load_font('cjk' if lang == 'zh' else 'bold', 26)
+            lbl = '即将播放' if lang == 'zh' else 'UP NEXT'
+            d.text((qx0 + q_pad, qy0 + 40), lbl, font=f_qlbl,
+                   fill=rgba(muted_rgb, 0.92), anchor='lm')
+            if q_len > 0:
+                f_qcnt = load_font('mono', 23)
+                d.text((qx1 - q_pad, qy0 + 40), '%d TRACKS' % q_len,
+                       font=f_qcnt, fill=rgba(muted_rgb, 0.72), anchor='rm')
+            d.line([(qx0 + q_pad, qy0 + 70), (qx1 - q_pad, qy0 + 70)],
+                   fill=rgba(border_rgb, 0.65), width=2)
+            max_items = 3
+            list_y0 = qy0 + 82
+            row_h = max(44, (qy1 - list_y0 - 18) / float(max_items))
+            f_qt = load_font('cjk', 30)
+            f_qi = load_font('mono', 24)
+
+        if not up_next:
+            f_emp = load_font('cjk' if lang == 'zh' else 'sans', 25)
+            msg = '播放队列暂无更多曲目' if lang == 'zh' else 'Queue is empty'
+            d.text(((qx0 + qx1) * 0.5, (list_y0 + qy1) * 0.5), msg,
+                   font=f_emp, fill=rgba(muted_rgb, 0.7), anchor='mm')
+        else:
+            for idx, item in enumerate(up_next[:max_items]):
+                ry = list_y0 + (idx + 0.5) * row_h
+                nt = item.get('track') or ''
+                na = item.get('artist') or ''
+                d.text((qx0 + q_pad, ry), '%02d' % (idx + 1), font=f_qi,
+                       fill=rgba(accent if idx == 0 else muted_rgb, 0.85),
+                       anchor='lm')
+                tx = qx0 + q_pad + 44
+                if g['is_landscape']:
+                    full_s = ('%s - %s' % (nt, na)) if na else nt
+                    d.text((tx, ry),
+                           _truncate_text(f_qt, full_s, qw - q_pad * 2 - 48),
+                           font=f_qt, fill=rgba(color, 0.90 if idx == 0 else 0.74),
+                           anchor='lm')
+                else:
+                    art_w = min(220, int(round(qw * 0.28))) if na else 0
+                    trk_w = qw - q_pad * 2 - 52 - (art_w + 18 if art_w else 0)
+                    d.text((tx, ry), _truncate_text(f_qt, nt, trk_w),
+                           font=f_qt, fill=rgba(color, 0.92 if idx == 0 else 0.78),
+                           anchor='lm')
+                    if na:
+                        f_qa = load_font('cjk', 25)
+                        d.text((qx1 - q_pad, ry), _truncate_text(f_qa, na, art_w),
+                               font=f_qa, fill=rgba(muted_rgb, 0.82), anchor='rm')
+
+    _composite_layer(img, layer, (g['x0'], g['y0']), glow=0.0, opacity=opacity)
+
+
+_NO_LINE_START = set('。，！？；：、）》」』.,!?;:)]}')
+
+
+def _wrap_cjk_text(font, text, max_w, max_lines=3):
+    """Wrap mixed Chinese/English text into up to max_lines fitting max_w,
+    avoiding orphan leading punctuation."""
+    s = str(text or '').replace('\r', '').replace('\n', ' ').strip()
+    if not s:
+        return []
+    lines = []
+    cur = ''
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        cand = cur + ch
+        try:
+            tw = font.getlength(cand)
+        except Exception:
+            bb = font.getbbox(cand)
+            tw = bb[2] - bb[0]
+        if tw <= max_w or not cur:
+            cur = cand
+            idx += 1
+        elif ch in _NO_LINE_START and len(cur) >= 2:
+            # Keep punctuation attached to end of previous line instead of orphan line
+            cur += ch
+            lines.append(cur.rstrip())
+            cur = ''
+            idx += 1
+            if len(lines) >= max_lines - 1:
+                break
+        else:
+            lines.append(cur.rstrip())
+            cur = ch.lstrip()
+            idx += 1
+            if len(lines) >= max_lines - 1:
+                break
+    rest = (cur + s[idx:]).lstrip()
+    if rest and len(lines) < max_lines:
+        lines.append(_truncate_text(font, rest, max_w))
+    elif rest and lines:
+        lines[-1] = _truncate_text(font, lines[-1] + rest, max_w)
+    return lines[:max_lines]
+
+
+def _strip_emoji(text):
+    """Remove non-BMP emoji characters that wqy-microhei renders as tofu boxes."""
+    return ''.join(ch for ch in str(text or '') if ord(ch) < 0x1F000).strip()
+
+
+def _get_nebula_panel(w, h, state, c1, c2, c3, rad=44, pad=36):
+    """Build and cache a sci-fi cosmic nebula panel background (RGBA)
+    with baked outer cosmic glow halo so every frame stays super fast."""
+    key = (w, h, state, c1, c2, c3, rad, pad)
+    if key in _nebula_cache:
+        _nebula_cache.move_to_end(key)
+        return _nebula_cache[key]
+
+    import random
+    rng = random.Random(hash((state, w, h)) & 0xFFFFFFFF)
+
+    # Render smooth nebula clouds at 1/4 scale then upsample for high speed & velvet softness
+    sw = max(64, w // 4)
+    sh = max(64, h // 4)
+    is_land = w > h
+
+    base = Image.new('RGBA', (sw, sh), (4, 7, 16, 250))
+    clouds = Image.new('RGBA', (sw, sh), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(clouds)
+
+    # Core orbital glow behind the nebula sphere
+    core_x = int(sw * (0.20 if is_land else 0.50))
+    core_y = int(sh * (0.52 if is_land else 0.34))
+
+    blobs = [
+        (core_x, core_y, sw * 0.24, sh * 0.44, c1, 140),
+        (core_x + sw * 0.14, core_y - sh * 0.16, sw * 0.22, sh * 0.34, c2, 115),
+        (core_x - sw * 0.08, core_y + sh * 0.18, sw * 0.18, sh * 0.30, c3, 105),
+        (sw * 0.62, sh * 0.26, sw * 0.32, sh * 0.38, c2, 68),
+        (sw * 0.78, sh * 0.78, sw * 0.28, sh * 0.34, c1, 58),
+        (sw * 0.45, sh * 0.85, sw * 0.26, sh * 0.30, c3, 52),
+    ]
+    for bx, by, rx, ry, col, alpha in blobs:
+        cd.ellipse(
+            (bx - rx, by - ry, bx + rx, by + ry),
+            fill=(col[0], col[1], col[2], alpha),
+        )
+
+    # Soft sweeping cosmic filament arcs
+    for i in range(3):
+        fx0 = rng.randint(0, sw // 3)
+        fy0 = rng.randint(sh // 5, sh - sh // 5)
+        fx1 = rng.randint(sw // 2, sw)
+        fy1 = rng.randint(sh // 6, sh - sh // 6)
+        col = (c1, c2, c3)[i % 3]
+        cd.line([(fx0, fy0), (core_x, core_y), (fx1, fy1)],
+                fill=(col[0], col[1], col[2], 78), width=max(4, sh // 9))
+
+    clouds = clouds.filter(ImageFilter.GaussianBlur(radius=max(10, min(sw, sh) // 6)))
+    comp = Image.alpha_composite(base, clouds)
+
+    # Upsample to full panel size
+    panel = comp.resize((w, h), Image.BILINEAR)
+
+    # Rounded mask so nebula stays strictly inside card corners
+    mask = Image.new('L', (w, h), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, w - 1, h - 1), radius=rad, fill=255)
+    out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    out.paste(panel, (0, 0), mask)
+
+    d = ImageDraw.Draw(out)
+
+    # Subtle cosmic starfield dust & 4-point sparkles
+    n_stars = 95 if is_land else 110
+    for _ in range(n_stars):
+        sx = rng.randint(rad // 2, w - rad // 2)
+        sy = rng.randint(rad // 2, h - rad // 2)
+        # Keep stars slightly denser near the nebula core
+        r_pick = rng.random()
+        if r_pick > 0.94:
+            # 4-point sparkle star
+            arm = rng.randint(5, 9)
+            sc = blend_rgb((245, 248, 255), c1 if rng.random() < 0.5 else c2, 0.35)
+            sa = rng.randint(155, 235)
+            d.line([(sx - arm, sy), (sx + arm, sy)], fill=rgba(sc, sa / 255.0), width=1)
+            d.line([(sx, sy - arm), (sx, sy + arm)], fill=rgba(sc, sa / 255.0), width=1)
+            d.ellipse((sx - 2, sy - 2, sx + 2, sy + 2), fill=(255, 255, 255, 240))
+        else:
+            sr = 1 if r_pick < 0.72 else 2
+            sa = rng.randint(60, 195)
+            sc = blend_rgb((235, 242, 255), c2, rng.random() * 0.45)
+            d.ellipse((sx - sr, sy - sr, sx + sr, sy + sr),
+                      fill=(sc[0], sc[1], sc[2], sa))
+
+    # Crisp futuristic inner border + subtle top sheen
+    d.rounded_rectangle(
+        (1, 1, w - 2, h - 2), radius=rad,
+        outline=rgba(c1, 0.72), width=3,
+    )
+    d.rounded_rectangle(
+        (8, 8, w - 9, h - 9), radius=max(8, rad - 7),
+        outline=rgba(c2, 0.22), width=1,
+    )
+
+    # Corner sci-fi HUD targeting brackets tucked neatly inside rounded corners
+    bl = 28
+    bt = 3
+    bo = 30
+    bcol = rgba(blend_rgb(c1, (255, 255, 255), 0.35), 0.85)
+    # Top-left
+    d.line([(bo, bo + bl), (bo, bo), (bo + bl, bo)], fill=bcol, width=bt)
+    # Top-right
+    d.line([(w - bo - bl, bo), (w - bo, bo), (w - bo, bo + bl)], fill=bcol, width=bt)
+    # Bottom-left
+    d.line([(bo, h - bo - bl), (bo, h - bo), (bo + bl, h - bo)], fill=bcol, width=bt)
+    # Bottom-right
+    d.line([(w - bo - bl, h - bo), (w - bo, h - bo), (w - bo, h - bo - bl)], fill=bcol, width=bt)
+
+    # Bake outer cosmic glow halo directly into cached sprite for fast per-frame blitting
+    full_w = w + pad * 2
+    full_h = h + pad * 2
+    gw = max(32, full_w // 4)
+    gh = max(32, full_h // 4)
+    gs = Image.new('RGBA', (gw, gh), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(gs)
+    gd.rounded_rectangle(
+        ((pad - 6) // 4, (pad - 6) // 4, (pad + w + 6) // 4, (pad + h + 6) // 4),
+        radius=max(4, (rad + 6) // 4), outline=rgba(c1, 0.50), width=4,
+    )
+    gs = gs.filter(ImageFilter.GaussianBlur(radius=4))
+    baked = gs.resize((full_w, full_h), Image.BILINEAR)
+    baked.alpha_composite(out, (pad, pad))
+
+    _cache_put(_nebula_cache, key, baked)
+    return baked
+
+
+def _draw_nebula_orb(d, layer, cx, cy, r, c1, c2, c3, state, phase_t):
+    """Draw a glowing sci-fi orbital nebula energy core with soundwaves."""
+    # Soft radial halo behind orb
+    halo_r = int(r * 1.48)
+    halo = Image.new('RGBA', (halo_r * 2, halo_r * 2), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(halo)
+    hd.ellipse((halo_r - r * 1.10, halo_r - r * 1.10,
+                halo_r + r * 1.10, halo_r + r * 1.10),
+               fill=rgba(c1, 0.32))
+    hd.ellipse((halo_r - r * 0.78, halo_r - r * 0.78,
+                halo_r + r * 0.78, halo_r + r * 0.78),
+               fill=rgba(c2, 0.38))
+    halo = halo.filter(ImageFilter.GaussianBlur(radius=max(10, int(r * 0.24))))
+    layer.alpha_composite(halo, (int(cx - halo_r), int(cy - halo_r)))
+
+    # Outer concentric orbital arcs (slight phase shift for living feel)
+    ang = (phase_t * 36.0) % 360.0
+    arc_specs = (
+        (r * 1.24, ang, ang + 115, c1, 3, 0.78),
+        (r * 1.24, ang + 180, ang + 275, c2, 2, 0.55),
+        (r * 1.08, -ang * 1.4, -ang * 1.4 + 140, c3, 2, 0.70),
+        (r * 1.08, -ang * 1.4 + 195, -ang * 1.4 + 315, c1, 2, 0.45),
+    )
+    for ar, a0, a1, col, lw, al in arc_specs:
+        d.arc((cx - ar, cy - ar, cx + ar, cy + ar),
+              start=a0, end=a1, fill=rgba(col, al), width=lw)
+
+    # Orbiting luminous nodes on outer ring
+    for off_deg, col, nr in ((ang + 115, c1, 6), (ang + 275, c2, 5), (-ang * 1.4 + 140, c3, 4)):
+        rad_a = math.radians(off_deg)
+        nx = cx + math.cos(rad_a) * r * 1.24
+        ny = cy + math.sin(rad_a) * r * 1.24
+        d.ellipse((nx - nr - 3, ny - nr - 3, nx + nr + 3, ny + nr + 3),
+                  fill=rgba(col, 0.32))
+        d.ellipse((nx - nr, ny - nr, nx + nr, ny + nr),
+                  fill=(245, 250, 255, 245))
+
+    # Deep glass inner orb body
+    d.ellipse((cx - r * 0.90, cy - r * 0.90, cx + r * 0.90, cy + r * 0.90),
+              fill=(8, 13, 28, 222),
+              outline=rgba(c1, 0.88), width=3)
+
+    # Inner nebula vortex rings
+    d.ellipse((cx - r * 0.72, cy - r * 0.72, cx + r * 0.72, cy + r * 0.72),
+              outline=rgba(c2, 0.42), width=2)
+    d.ellipse((cx - r * 0.56, cy - r * 0.56, cx + r * 0.56, cy + r * 0.56),
+              fill=rgba(blend_rgb(c1, c2, 0.45), 0.22),
+              outline=rgba(c3, 0.32), width=1)
+
+    # Central sci-fi equalizer waveform bars
+    n_bars = 7
+    gap = max(6, int(r * 0.085))
+    bw = max(6, int(r * 0.078))
+    tot_w = n_bars * bw + (n_bars - 1) * gap
+    sx = cx - tot_w * 0.5
+    if state == 'speaking':
+        base_pat = (0.34, 0.66, 0.92, 1.0, 0.84, 0.58, 0.36)
+    elif state == 'listening':
+        base_pat = (0.28, 0.48, 0.72, 0.86, 0.68, 0.44, 0.26)
+    elif state == 'tool':
+        base_pat = (0.30, 0.55, 0.42, 0.78, 0.46, 0.60, 0.32)
+    else:
+        base_pat = (0.22, 0.32, 0.40, 0.48, 0.38, 0.30, 0.22)
+
+    for i in range(n_bars):
+        wave = 0.84 + 0.16 * math.sin(phase_t * 3.1 + i * 0.95)
+        bh = max(bw * 1.4, r * 0.86 * base_pat[i] * wave)
+        bx = sx + i * (bw + gap)
+        t = i / float(max(1, n_bars - 1))
+        col = blend_rgb(c1, c2, t)
+        bright_col = blend_rgb(col, (255, 255, 255), 0.40)
+        d.rounded_rectangle(
+            (bx, cy - bh * 0.5, bx + bw, cy + bh * 0.5),
+            radius=bw // 2, fill=rgba(bright_col, 0.96),
+        )
+
+
+def _draw_voice_hud(img, vstate):
+    """Draw a large futuristic Gemini Live nebula voice overlay."""
+    if not isinstance(vstate, dict) or not vstate.get('active'):
+        return
+    W, H = img.size
+    is_land = W > H
+    st = str(vstate.get('state') or 'listening')
+    palettes = {
+        'listening': ((29, 233, 182), (0, 180, 216), (58, 134, 255), '正在聆听'),
+        'speaking': ((92, 141, 255), (155, 93, 229), (0, 212, 255), '正在回复'),
+        'tool': ((255, 176, 74), (255, 107, 107), (56, 189, 248), '执行指令'),
+        'connecting': ((59, 130, 246), (34, 211, 238), (99, 102, 241), '连接星云'),
+        'error': ((255, 92, 108), (255, 143, 163), (127, 29, 29), '语音提示'),
+    }
+    c1, c2, c3, title = palettes.get(
+        st, ((92, 141, 255), (155, 93, 229), (0, 212, 255), '语音助手')
+    )
+
+    user_t = _strip_emoji(vstate.get('user_text') or '')
+    asst_t = _strip_emoji(vstate.get('assistant_text') or '')
+    err_t = _strip_emoji(vstate.get('error') or '')
+
+    if st == 'error' and err_t:
+        primary = err_t
+        secondary = '按音量键关闭'
+    elif st in ('speaking', 'tool', 'connecting') and asst_t:
+        primary = asst_t
+        secondary = ('你：' + user_t) if user_t else '按音量键结束对话 · 随时可打断'
+    elif user_t:
+        primary = user_t
+        secondary = '松口自动回复 · 按音量键结束'
+    else:
+        primary = '我在听，请说…' if st == 'listening' else title
+        secondary = '音乐 · 闹钟 · 天气 · 联网搜索 · 豆包 Agent · 长期记忆'
+
+    # Gently dim the background screen so the nebula window feels immersive
+    scrim = Image.new('RGBA', (W, H), (2, 4, 10, 198))
+    img.paste(scrim, (0, 0), scrim)
+
+    # Large, commanding floating nebula stage panel
+    bar_w = min(W - 100, 1780 if is_land else 960)
+    bar_h = 560 if is_land else 940
+    rad = 46
+    pad = 36
+
+    panel_bg = _get_nebula_panel(bar_w, bar_h, st, c1, c2, c3, rad=rad, pad=pad)
+    layer = panel_bg.copy()
+
+    d = ImageDraw.Draw(layer)
+    phase_t = float(vstate.get('ts') or 0.0)
+
+    # Header row inside card
+    hdr_y = pad + 56
+    f_sub = load_font('cjk', 22)
+    d.ellipse((pad + 54, hdr_y - 6, pad + 66, hdr_y + 6), fill=rgba(c1, 1.0))
+    d.text((pad + 82, hdr_y), 'GEMINI LIVE  ·  小豆', font=f_sub,
+           fill=(206, 222, 248, 225), anchor='lm')
+
+    # Glowing right-side status badge
+    f_badge = load_font('cjk', 24)
+    bw = int(round(f_badge.getlength(title))) + 52
+    bx1 = pad + bar_w - 52
+    bx0 = bx1 - bw
+    by0 = hdr_y - 22
+    by1 = hdr_y + 22
+    d.rounded_rectangle((bx0, by0, bx1, by1), radius=22,
+                        fill=rgba(c1, 0.18), outline=rgba(c1, 0.72), width=2)
+    d.ellipse((bx0 + 18, hdr_y - 5, bx0 + 28, hdr_y + 5), fill=rgba(c1, 1.0))
+    d.text((bx0 + 38, hdr_y), title, font=f_badge,
+           fill=rgba(blend_rgb(c1, (255, 255, 255), 0.35), 1.0), anchor='lm')
+
+    # Thin luminous header divider
+    d.line([(pad + 46, pad + 92), (pad + bar_w - 46, pad + 92)],
+           fill=rgba(c2, 0.28), width=2)
+
+    if is_land:
+        # Left orbital nebula core, right generous transcript stage
+        orb_cx = pad + int(bar_w * 0.20)
+        orb_cy = pad + int(bar_h * 0.56)
+        orb_r = 128
+        _draw_nebula_orb(d, layer, orb_cx, orb_cy, orb_r, c1, c2, c3, st, phase_t)
+
+        # Subtle vertical glass separator
+        sep_x = pad + int(bar_w * 0.38)
+        d.line([(sep_x, pad + 126), (sep_x, pad + bar_h - 48)],
+               fill=rgba(c2, 0.20), width=2)
+
+        tx0 = sep_x + 56
+        max_tw = (pad + bar_w - 58) - tx0
+        f_pri = load_font('cjk', 46)
+        lines = _wrap_cjk_text(f_pri, primary, max_tw, max_lines=3)
+        line_h = 66
+        block_h = len(lines) * line_h
+        ty = pad + int(bar_h * 0.48) - block_h * 0.5 + line_h * 0.5
+        for ln in lines:
+            d.text((tx0, ty), ln, font=f_pri, fill=(244, 248, 255, 255), anchor='lm')
+            ty += line_h
+
+        # Bottom user echo / hint
+        f_sec = load_font('cjk', 28)
+        d.text((tx0, pad + bar_h - 86), _truncate_text(f_sec, secondary, max_tw),
+               font=f_sec, fill=(154, 174, 208, 232), anchor='lm')
+    else:
+        # Portrait vertical stage: large centered nebula core above wrapped text
+        orb_cx = pad + bar_w * 0.5
+        orb_cy = pad + int(bar_h * 0.36)
+        orb_r = 148
+        _draw_nebula_orb(d, layer, orb_cx, orb_cy, orb_r, c1, c2, c3, st, phase_t)
+
+        max_tw = bar_w - 112
+        f_pri = load_font('cjk', 44)
+        lines = _wrap_cjk_text(f_pri, primary, max_tw, max_lines=4)
+        line_h = 64
+        block_h = len(lines) * line_h
+        ty = pad + int(bar_h * 0.69) - block_h * 0.5 + line_h * 0.5
+        for ln in lines:
+            d.text((pad + bar_w * 0.5, ty), ln, font=f_pri,
+                   fill=(244, 248, 255, 255), anchor='mm')
+            ty += line_h
+
+        f_sec = load_font('cjk', 26)
+        d.text((pad + bar_w * 0.5, pad + bar_h - 68),
+               _truncate_text(f_sec, secondary, max_tw),
+               font=f_sec, fill=(154, 174, 208, 232), anchor='mm')
+
+    dest_x = int((W - bar_w) * 0.5) - pad
+    dest_y = int((H - bar_h) * (0.50 if is_land else 0.52)) - pad
+    _paste_rgba(img, layer, dest_x, dest_y)
+
+
 def _draw_page_indicator(img, count, active_idx):
     """Draw subtle minimalist screen-indicator dots near bottom center."""
     if count <= 1:
@@ -2858,6 +4022,18 @@ def element_box(el, orientation, ctx=None):
             x0 = el['x'] - w * 0.5
         return [float(x0), float(el['y']), w, h]
 
+    if etype == 'music':
+        w = float(max(360, int(round(el.get('w', 950)))))
+        h = float(max(320, int(round(el.get('h', 1765)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
     if etype == 'text':
         text = resolve_tokens(el.get('value', ''), ctx)
         if not text:
@@ -2947,6 +4123,8 @@ def render(orientation, layout, ctx=None, screen_index=None):
             _draw_weather_element(img, el, ctx)
         elif etype == 'agents':
             _draw_agents_element(img, el, ctx)
+        elif etype == 'music':
+            _draw_music_element(img, el, ctx)
         elif etype == 'text':
             value = resolve_tokens(el.get('value', ''), ctx)
             _draw_text_element(img, el, value)
@@ -2955,6 +4133,9 @@ def render(orientation, layout, ctx=None, screen_index=None):
 
     if lay.get('page_indicator', True) and len(lay['screens']) > 1:
         _draw_page_indicator(img, len(lay['screens']), idx)
+
+    if ctx.get('voice'):
+        _draw_voice_hud(img, ctx['voice'])
 
     return img
 

@@ -144,7 +144,7 @@ def cmd_shot(args):
 
 
 def cmd_install(args):
-    """Copy renderer, fonts and the service unit onto the device."""
+    """Copy renderer, fonts, voice setup script and service units onto device."""
     cmd = (
         'ssh %s "mkdir -p %s"' % (DEVICE, REMOTE_DIR) + ' && ' +
         'scp -q -r %s %s:%s/' % (os.path.join(ROOT, 'renderer'), DEVICE,
@@ -154,13 +154,19 @@ def cmd_install(args):
         'scp -q %s %s:/etc/systemd/system/%s.service' % (
             os.path.join(ROOT, 'systemd', 'phoen-screen.service'), DEVICE,
             REMOTE_SERVICE) + ' && ' +
-        'ssh %s "systemctl daemon-reload && systemctl enable %s && '
-        'systemctl restart %s && systemctl is-active %s"'
+        'scp -q %s %s:/etc/systemd/system/phoen-voice.service' % (
+            os.path.join(ROOT, 'systemd', 'phoen-voice.service'), DEVICE) + ' && ' +
+        'scp -q %s %s:/usr/local/bin/phoen-voice-setup' % (
+            os.path.join(ROOT, 'tools', 'setup-gemini-key.sh'), DEVICE) + ' && ' +
+        'ssh %s "chmod +x /usr/local/bin/phoen-voice-setup && '
+        'systemctl daemon-reload && systemctl enable %s phoen-voice && '
+        'systemctl restart %s phoen-voice && '
+        'systemctl is-active %s phoen-voice"'
         % (DEVICE, REMOTE_SERVICE, REMOTE_SERVICE, REMOTE_SERVICE)
     )
     rc, out, err = sh(cmd, timeout=120)
     if rc == 0:
-        print('installed on %s (%s active)' % (DEVICE, out))
+        print('installed on %s (%s)' % (DEVICE, out.replace('\n', ', ')))
         return 0
     print('install failed: %s %s' % (out, err), file=sys.stderr)
     return 1

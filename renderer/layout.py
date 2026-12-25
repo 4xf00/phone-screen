@@ -36,6 +36,7 @@ WEATHER_MODES = ('full', 'current', 'forecast')
 WEATHER_STYLES = ('card', 'minimal', 'glass')
 AGENTS_STYLES = ('card', 'minimal')
 AGENTS_SHOW_MODES = ('used', 'remaining')
+MUSIC_STYLES = ('vinyl', 'card', 'minimal')
 BG_STYLES = ('solid', 'linear', 'radial', 'vignette')
 
 # font hint -> ordered list of file names to try inside the font directory
@@ -188,6 +189,21 @@ def _norm_element(el, index):
         el.setdefault('warn_color', '#ffb04a')
         el.setdefault('alert_color', '#ff5c6c')
         el.setdefault('radius', 28)
+    elif etype == 'music':
+        el.setdefault('style', 'vinyl')
+        if el['style'] not in MUSIC_STYLES:
+            el['style'] = 'vinyl'
+        el.setdefault('w', 950)
+        el.setdefault('h', 1765)
+        el.setdefault('lang', 'zh')
+        el.setdefault('show_queue', True)
+        el.setdefault('show_volume', True)
+        el.setdefault('color', '#edf3ff')
+        el.setdefault('accent', '#e63946')
+        el.setdefault('muted_color', '#7e90aa')
+        el.setdefault('card_color', '#0e1420')
+        el.setdefault('border_color', '#1f2c44')
+        el.setdefault('radius', 30)
     elif etype == 'text':
         el.setdefault('size', 48)
         el.setdefault('letter_spacing', 0)
@@ -223,6 +239,11 @@ def _norm_screen(scr, index, fallback_bg=BG_DEFAULT):
     scr = dict(scr or {})
     scr.setdefault('id', 'screen%d' % (index + 1))
     scr.setdefault('name', '主时钟' if index == 0 else ('第 %d 屏' % (index + 1)))
+    raw_ref = scr.get('refresh_seconds', 0)
+    try:
+        scr['refresh_seconds'] = max(0, int(raw_ref))
+    except Exception:
+        scr['refresh_seconds'] = 0
     bg = scr.get('background', fallback_bg)
     scr['portrait'] = _norm_section(scr.get('portrait'), bg)
     scr['landscape'] = _norm_section(scr.get('landscape'), bg)
@@ -284,6 +305,56 @@ def get_screen(layout, screen_index=None):
     idx = lay['active_screen'] if screen_index is None else int(screen_index)
     idx = idx % len(screens)
     return lay, screens[idx], idx
+
+
+def screen_refresh_seconds(scr, orientation):
+    """Return effective refresh cadence in seconds for a screen.
+
+    Explicit ``refresh_seconds > 0`` wins. Otherwise (0 / auto) infer from
+    the elements present in the active orientation:
+      * 1s     if seconds ({SS}, analog show_seconds, colon_blink, seconds progress)
+      * 60s    if minutes/time/battery tokens or minutes/day/battery progress
+      * 3600s  if Omarchy agents widget
+      * 86400s if purely daily (calendar / weather / static text)
+    """
+    explicit = int((scr or {}).get('refresh_seconds', 0) or 0)
+    if explicit > 0:
+        return explicit
+    sec = (scr or {}).get(orientation) or {}
+    els = [e for e in (sec.get('elements') or []) if e.get('visible', True)]
+    has_min = False
+    has_agents = False
+    has_music = False
+    for e in els:
+        et = e.get('type')
+        val = str(e.get('value') or '')
+        if '{SS}' in val:
+            return 1
+        if et == 'analog' and e.get('show_seconds', True):
+            return 1
+        if et == 'digits' and e.get('colon_blink', False):
+            return 1
+        if et == 'progress' and e.get('source') == 'seconds':
+            return 1
+        if et == 'music':
+            has_music = True
+        if any(tok in val for tok in ('{HH}', '{MM}', '{H12}', '{TIME}',
+                                      '{BATT}', '{BATT_NUM}', '{BATT_ICON}',
+                                      '{UPTIME}')):
+            has_min = True
+        if et in ('digits', 'analog'):
+            has_min = True
+        if et == 'progress' and e.get('source') in ('minutes', 'day', 'battery'):
+            has_min = True
+        if et == 'agents':
+            has_agents = True
+    if has_music:
+        return 5
+    if has_min:
+        return 60
+    if has_agents:
+        return 3600
+    return 86400
 
 
 def lux_to_ratio(lux, curve):

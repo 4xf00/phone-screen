@@ -1220,6 +1220,7 @@ SCREEN_TEMPLATES = [
         'screen': {
             'id': 'calendar',
             'name': '日历',
+            'refresh_seconds': 86400,
             'portrait': {
                 'background': '#06080d',
                 'background_style': 'radial',
@@ -1563,6 +1564,7 @@ SCREEN_TEMPLATES = [
         'screen': {
             'id': 'weather',
             'name': '天气',
+            'refresh_seconds': 86400,
             'portrait': {
                 'background': '#060911',
                 'background_style': 'radial',
@@ -1665,6 +1667,7 @@ SCREEN_TEMPLATES = [
         'screen': {
             'id': 'agents',
             'name': 'AI 额度',
+            'refresh_seconds': 3600,
             'portrait': {
                 'background': '#06080f',
                 'background_style': 'radial',
@@ -1751,6 +1754,68 @@ SCREEN_TEMPLATES = [
                         'align': 'center',
                         'font': 'cjk',
                         'letter_spacing': 3,
+                    },
+                ],
+            },
+        },
+    },
+    {
+        'id': 'music-player',
+        'name': '音乐控制台',
+        'desc': '黑胶唱盘与触控音乐面板，支持播放/暂停、切歌、进度拖动与音量调节',
+        'tags': ['音乐', '五屏推荐', '触控'],
+        'swatches': ['#07090f', '#101521', '#e63946', '#edf3ff'],
+        'screen': {
+            'id': 'music',
+            'name': '音乐',
+            'refresh_seconds': 0,
+            'portrait': {
+                'background': '#07090f',
+                'background_style': 'radial',
+                'background_end': '#141222',
+                'elements': [
+                    {
+                        'id': 'music_main',
+                        'type': 'music',
+                        'style': 'vinyl',
+                        'x': 540,
+                        'y': 155,
+                        'w': 950,
+                        'h': 1840,
+                        'lang': 'zh',
+                        'show_queue': True,
+                        'show_volume': True,
+                        'color': '#edf3ff',
+                        'accent': '#e63946',
+                        'muted_color': '#7e90aa',
+                        'card_color': '#0e1420',
+                        'border_color': '#1f2c44',
+                        'radius': 32,
+                    },
+                ],
+            },
+            'landscape': {
+                'background': '#07090f',
+                'background_style': 'radial',
+                'background_end': '#141222',
+                'elements': [
+                    {
+                        'id': 'music_main',
+                        'type': 'music',
+                        'style': 'vinyl',
+                        'x': 1080,
+                        'y': 95,
+                        'w': 1980,
+                        'h': 885,
+                        'lang': 'zh',
+                        'show_queue': True,
+                        'show_volume': True,
+                        'color': '#edf3ff',
+                        'accent': '#e63946',
+                        'muted_color': '#7e90aa',
+                        'card_color': '#0e1420',
+                        'border_color': '#1f2c44',
+                        'radius': 32,
                     },
                 ],
             },

@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from renderer import agents as AAPI
 from renderer import layout as L
+from renderer import music as MAPI
 from renderer import presets as P
 from renderer import render as R
 from renderer import weather as WAPI
@@ -43,13 +44,15 @@ FB = '/dev/fb0'
 STRIDE = 4352
 LAYOUT_PATH = os.environ.get('PHOEN_LAYOUT', '/etc/phoen-screen/layout.json')
 STATE_PATH = '/run/phoen-screen.json'
+VOICE_STATE_PATH = '/run/phoen-voice.json'
+SCREEN_CMD_PATH = '/run/phoen-screen-cmd.json'
 
 SHIFT_RANGE = 28
 SHIFT_INTERVAL = float(os.environ.get('SHIFT_INTERVAL', '180'))
 ACCEL_INTERVAL = 0.8
 BRIGHT_INTERVAL = 2.0
 EMA_ALPHA = 0.35
-TOUCH_DEBOUNCE = 0.35
+TOUCH_DEBOUNCE = 0.25
 VERBOSE = os.environ.get('PHOEN_VERBOSE', '1') not in ('0', 'no', 'false')
 
 
@@ -211,22 +214,50 @@ def find_touch_dev():
     return None
 
 
-def panel_to_logical_x(px, py, rot):
-    """Map raw touchscreen panel coords (0..1079, 0..2159) to (lx, logical_w).
+def panel_to_logical_xy(px, py, rot):
+    """Map raw touchscreen panel coords (0..1079, 0..2159) to (lx, ly, lw, lh).
 
     Exact inverse of render.to_panel / orig_panel for all four rotations:
-      ROT=0 (portrait):           panel=(lx, ly)           -> lx = px
-      ROT=1 (landscape):          panel=(W-1-ly, lx)       -> lx = py
-      ROT=2 (portrait reversed):  panel=(W-1-lx, H-1-ly)   -> lx = W-1-px
-      ROT=3 (landscape reversed): panel=(ly, H-1-lx)       -> lx = H-1-py
+      ROT=0 (portrait):           panel=(lx, ly)           -> (px, py)
+      ROT=1 (landscape):          panel=(W-1-ly, lx)       -> (py, W-1-px)
+      ROT=2 (portrait reversed):  panel=(W-1-lx, H-1-ly)   -> (W-1-px, H-1-py)
+      ROT=3 (landscape reversed): panel=(ly, H-1-lx)       -> (H-1-py, px)
     """
     if rot == 1:
-        return py, R.PANEL_H
+        return py, (R.PANEL_W - 1) - px, R.PANEL_H, R.PANEL_W
     if rot == 2:
-        return (R.PANEL_W - 1) - px, R.PANEL_W
+        return (R.PANEL_W - 1) - px, (R.PANEL_H - 1) - py, R.PANEL_W, R.PANEL_H
     if rot == 3:
-        return (R.PANEL_H - 1) - py, R.PANEL_H
-    return px, R.PANEL_W
+        return (R.PANEL_H - 1) - py, px, R.PANEL_H, R.PANEL_W
+    return px, py, R.PANEL_W, R.PANEL_H
+
+
+def panel_to_logical_x(px, py, rot):
+    """Backward-compatible wrapper returning (lx, logical_w)."""
+    lx, _, lw, _ = panel_to_logical_xy(px, py, rot)
+    return lx, lw
+
+
+def hit_test_music(scr, orientation, lx, ly):
+    """Test whether logical tap (lx, ly) hits an interactive music control.
+
+    Returns ``(action, value)`` or ``(None, None)`` if outside all controls.
+    """
+    sec = (scr or {}).get(orientation) or {}
+    for el in reversed(sec.get('elements') or []):
+        if not el.get('visible', True) or el.get('type') != 'music':
+            continue
+        zones = R.music_hit_zones(el, orientation)
+        for name in ('toggle', 'prev', 'next', 'vol_down', 'vol_up'):
+            rect = zones.get(name)
+            if rect and rect[0] <= lx <= rect[2] and rect[1] <= ly <= rect[3]:
+                return name, None
+        srect = zones.get('seek')
+        if srect and srect[0] <= lx <= srect[2] and srect[1] <= ly <= srect[3]:
+            tx0, tx1 = zones.get('seek_track', (srect[0], srect[2]))
+            frac = max(0.0, min(1.0, (lx - tx0) / max(1.0, float(tx1 - tx0))))
+            return 'seek', frac
+    return None, None
 
 
 def find_accel():
@@ -389,6 +420,71 @@ def layout_mtime():
         return 0
 
 
+def _file_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
+
+
+def read_voice_state():
+    try:
+        with open(VOICE_STATE_PATH) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not data.get('active'):
+            return None
+        # Auto-expire stale HUD (> 90s without updates)
+        if (time.time() - float(data.get('ts') or 0)) > 90.0:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def pop_screen_cmd():
+    if not os.path.exists(SCREEN_CMD_PATH):
+        return None
+    try:
+        with open(SCREEN_CMD_PATH) as f:
+            cmd = json.load(f)
+    except Exception:
+        cmd = None
+    try:
+        os.unlink(SCREEN_CMD_PATH)
+    except OSError:
+        pass
+    return cmd if isinstance(cmd, dict) else None
+
+
+def resolve_screen_target(layout, target):
+    """Map a target name/id/number to a 0-based screen index, or None."""
+    screens = layout.get('screens') or []
+    if not screens:
+        return None
+    t = str(target or '').strip().lower()
+    if t.isdigit():
+        idx = int(t) - 1
+        return idx if 0 <= idx < len(screens) else None
+    aliases = {
+        'clock': ('clock', '主时钟', '时钟', 'digits', 'analog'),
+        'calendar': ('calendar', '日历'),
+        'weather': ('weather', '天气'),
+        'agents': ('agents', 'ai', '额度', 'ai 额度'),
+        'music': ('music', '音乐'),
+    }
+    keys = aliases.get(t, (t,))
+    for i, s in enumerate(screens):
+        sid = str(s.get('id') or '').lower()
+        sname = str(s.get('name') or '').lower()
+        if sid in keys or sname in keys:
+            return i
+        for o in ('landscape', 'portrait'):
+            for e in (s.get(o) or {}).get('elements') or []:
+                if str(e.get('type') or '').lower() in keys:
+                    return i
+    return None
+
+
 def write_state(screen_idx, layout, rot, bl_on, boosted=False):
     try:
         screens = layout.get('screens') or []
@@ -431,6 +527,22 @@ def apply_auto_brightness(bl, bright_ema, bcfg, force=False):
     if abs(want - cur) >= thresh:
         bl.set_level(want)
         log('auto brightness: lux=%.2f -> %d' % (bright_ema, want))
+
+
+def compute_next_draw(now, interval):
+    """Schedule next frame aligned to wall-clock boundaries."""
+    interval = max(1, int(interval or 1))
+    if interval <= 1:
+        return int(now) + 1
+    if interval == 60:
+        return (int(now) // 60 + 1) * 60
+    if interval >= 86400:
+        # Next local midnight (+1s) so daily calendar/weather flips cleanly
+        dt = datetime.datetime.now().replace(
+            hour=0, minute=0, second=1, microsecond=0
+        ) + datetime.timedelta(days=1)
+        return dt.timestamp()
+    return now + interval
 
 
 def main():
@@ -487,6 +599,10 @@ def main():
     layout = load_layout()
     layout_stamp = layout_mtime()
     agents_stamp = agents_mtime()
+    weather_ver = WAPI.version()
+    music_ver = MAPI.version()
+    voice_stamp = _file_mtime(VOICE_STATE_PATH)
+    voice_state = read_voice_state()
     screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
     warmup_queue = [i for i in range(len(layout['screens'])) if i != screen_idx]
     write_state(screen_idx, layout, rot, bl.on, boosted=False)
@@ -497,8 +613,111 @@ def main():
 
         if agents_mtime() != agents_stamp:
             agents_stamp = agents_mtime()
-            next_draw = 0.0
+            scr_cur = layout['screens'][screen_idx % len(layout['screens'])]
+            if any(e.get('type') == 'agents'
+                   for o in ('portrait', 'landscape')
+                   for e in (scr_cur.get(o) or {}).get('elements') or []):
+                next_draw = 0.0
             log('agents snapshot reloaded')
+
+        if WAPI.version() != weather_ver:
+            weather_ver = WAPI.version()
+            scr_cur = layout['screens'][screen_idx % len(layout['screens'])]
+            if any(e.get('type') == 'weather'
+                   for o in ('portrait', 'landscape')
+                   for e in (scr_cur.get(o) or {}).get('elements') or []):
+                next_draw = 0.0
+            log('weather data updated')
+
+        if MAPI.version() != music_ver:
+            music_ver = MAPI.version()
+            scr_cur = layout['screens'][screen_idx % len(layout['screens'])]
+            if any(e.get('type') == 'music'
+                   for o in ('portrait', 'landscape')
+                   for e in (scr_cur.get(o) or {}).get('elements') or []):
+                next_draw = 0.0
+            log('music state updated')
+
+        # Watch Gemini Live voice HUD updates
+        v_mt = _file_mtime(VOICE_STATE_PATH)
+        if v_mt != voice_stamp:
+            voice_stamp = v_mt
+            prev_active = bool(voice_state and voice_state.get('active'))
+            voice_state = read_voice_state()
+            now_active = bool(voice_state and voice_state.get('active'))
+            if now_active:
+                if not bl.on:
+                    bl.set_on()
+                last_interact_ts = now
+                boost_ratio = float(layout.get('brightness', {}).get('touch_boost_ratio', 0.70) or 0.0)
+                boost_secs = int(layout.get('brightness', {}).get('touch_boost_seconds', 120) or 0)
+                if boost_ratio > 0 and boost_secs > 0 and bl.dir:
+                    target_b = max(1, min(bl.max, int(round(bl.max * boost_ratio))))
+                    bl.set_level(max(bl.current(), target_b))
+                    boost_until = now + boost_secs
+                next_draw = 0.0
+            elif prev_active:
+                next_draw = 0.0
+
+        # Watch external commands (e.g. from voice assistant)
+        scmd = pop_screen_cmd()
+        if scmd:
+            act = scmd.get('action')
+            if act == 'switch_screen':
+                t_idx = resolve_screen_target(layout, scmd.get('target'))
+                if t_idx is not None:
+                    screen_idx = t_idx
+                    if not bl.on:
+                        bl.set_on()
+                    last_interact_ts = now
+                    next_draw = 0.0
+                    write_state(screen_idx, layout, rot, bl.on,
+                                boosted=(boost_until > now))
+                    log('cmd(switch_screen): -> screen %d/%d (%s)'
+                        % (screen_idx + 1, len(layout['screens']),
+                           layout['screens'][screen_idx].get('name', '')))
+            elif act == 'screen_control':
+                sub = str(scmd.get('cmd') or '')
+                if sub == 'power_off':
+                    boost_until = 0.0
+                    bl.set_off()
+                    write_state(screen_idx, layout, rot, bl.on, boosted=False)
+                    log('cmd(screen_control): screen off')
+                elif sub == 'power_on':
+                    bl.set_on()
+                    last_interact_ts = now
+                    next_draw = 0.0
+                    write_state(screen_idx, layout, rot, bl.on,
+                                boosted=(boost_until > now))
+                    log('cmd(screen_control): screen on')
+                elif sub == 'brightness_auto':
+                    boost_until = 0.0
+                    if not bl.on:
+                        bl.set_on()
+                    apply_auto_brightness(bl, bright_ema, bcfg, force=True)
+                    write_state(screen_idx, layout, rot, bl.on, boosted=False)
+                    log('cmd(screen_control): brightness auto')
+                elif sub in ('brightness_set', 'brightness_up', 'brightness_down') and bl.dir:
+                    if not bl.on:
+                        bl.set_on()
+                    cur_pct = (bl.current() / float(max(1, bl.max))) * 100.0
+                    if sub == 'brightness_set':
+                        try:
+                            pct = max(5.0, min(100.0, float(scmd.get('level', cur_pct))))
+                        except Exception:
+                            pct = cur_pct
+                    elif sub == 'brightness_up':
+                        pct = min(100.0, cur_pct + 20.0)
+                    else:
+                        pct = max(5.0, cur_pct - 20.0)
+                    want = max(1, min(bl.max, int(round(bl.max * pct / 100.0))))
+                    bl.set_level(want)
+                    # Hold manual brightness for 30 min so auto-lux doesn't overwrite immediately
+                    boost_until = now + 1800
+                    last_interact_ts = now
+                    next_draw = 0.0
+                    write_state(screen_idx, layout, rot, bl.on, boosted=True)
+                    log('cmd(screen_control): %s -> %d (%.0f%%)' % (sub, want, pct))
 
         if layout_mtime() != layout_stamp:
             layout = load_layout()
@@ -578,16 +797,28 @@ def main():
         # Render frame
         if bl.on and now >= next_draw:
             orientation = 'landscape' if rot in (1, 3) else 'portrait'
+            scr = layout['screens'][screen_idx % len(layout['screens'])]
+            ref_sec = L.screen_refresh_seconds(scr, orientation)
             ctx = {
                 'now': datetime.datetime.now(),
                 'battery': read_battery(),
                 'uptime': read_uptime(),
+                'music_allow_demo': False,
+                'voice': voice_state,
             }
+            has_music = any(
+                e.get('type') == 'music' and e.get('visible', True)
+                for e in ((scr.get(orientation) or {}).get('elements') or [])
+            )
+            if has_music:
+                m_state = MAPI.get_music_state(allow_demo=False)
+                ctx['music_override'] = m_state
+                if not int(scr.get('refresh_seconds', 0) or 0):
+                    ref_sec = 5 if m_state.get('status') == 'playing' else 60
             try:
                 t0 = time.perf_counter()
                 img = R.render(orientation, layout, ctx, screen_index=screen_idx)
                 img = R.to_panel(img, rot)
-                scr = layout['screens'][screen_idx % len(layout['screens'])]
                 sec_bg = R.hex_to_rgb(
                     (scr.get(orientation) or {}).get('background'),
                     (7, 9, 12))
@@ -601,12 +832,12 @@ def main():
                 nbytes = fb.write(raw)
                 dt_ms = int((time.perf_counter() - t0) * 1000)
                 if VERBOSE:
-                    log('draw: scr=%d/%d rot=%d %s shift=(%d,%d) %dms bytes=%d'
+                    log('draw: scr=%d/%d rot=%d %s shift=(%d,%d) %dms ref=%ds'
                         % (screen_idx + 1, len(layout['screens']), rot,
-                           orientation, dx, dy, dt_ms, nbytes))
+                           orientation, dx, dy, dt_ms, ref_sec))
             except Exception as e:
                 log('render failed: %s' % e)
-            next_draw = int(time.time()) + 1
+            next_draw = compute_next_draw(time.time(), ref_sec)
 
             # Warm one non-active screen during idle headroom so first tap is instant
             if warmup_queue and (next_draw - time.time()) > 0.45:
@@ -717,8 +948,18 @@ def main():
                                     % (want, boost_ratio * 100.0, boost_secs))
 
                             n_scr = len(layout.get('screens') or [])
-                            if n_scr > 1:
-                                lx, lw = panel_to_logical_x(touch_x, touch_y, rot)
+                            orientation = 'landscape' if rot in (1, 3) else 'portrait'
+                            lx, ly, lw, lh = panel_to_logical_xy(
+                                touch_x - dx, touch_y - dy, rot)
+                            scr_cur = (layout['screens'][screen_idx % n_scr]
+                                       if n_scr > 0 else None)
+                            action, aval = hit_test_music(scr_cur, orientation, lx, ly)
+                            if action is not None:
+                                ok = MAPI.send_action(action, aval)
+                                next_draw = 0.0
+                                log('touch(music:%s): raw=(%d,%d) logical=(%d,%d) ok=%s'
+                                    % (action, touch_x, touch_y, lx, ly, ok))
+                            elif n_scr > 1:
                                 step = -1 if lx < (lw * 0.5) else 1
                                 side = 'left' if step < 0 else 'right'
                                 screen_idx = (screen_idx + step) % n_scr

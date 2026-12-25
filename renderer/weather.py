@@ -58,6 +58,11 @@ _mem_cache = {}          # key -> weather dict
 _inflight = set()        # keys currently fetching in background
 _last_fail = {}          # key -> timestamp
 _geo_mem = None
+_fetch_version = 0
+
+
+def version():
+    return _fetch_version
 
 
 def weather_meta(code, is_day=1, lang='zh'):
@@ -231,6 +236,7 @@ def _cache_key(lat, lon, auto_loc):
 
 
 def _do_fetch(key, lat, lon, city, auto_loc, timeout=6.0):
+    global _fetch_version
     try:
         if auto_loc:
             loc = resolve_auto_location(timeout=min(4.0, timeout))
@@ -242,6 +248,7 @@ def _do_fetch(key, lat, lon, city, auto_loc, timeout=6.0):
         with _lock:
             _mem_cache[key] = data
             _last_fail.pop(key, None)
+            _fetch_version += 1
             store = _load_disk_cache()
             store[key] = data
             _save_disk_cache(store)
