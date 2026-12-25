@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""phoen-screen command line.
+
+  phoen-screen serve     start the editor (http://127.0.0.1:8787)
+  phoen-screen sync      push layouts/current.json to the device
+  phoen-screen status    show device service / brightness / light level
+  phoen-screen shot      capture the device framebuffer to a PNG
+  phoen-screen install   copy the renderer + service onto the device
+  phoen-screen render    render a layout locally to a PNG (no device needed)
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
+REMOTE_DIR = os.environ.get('PHOEN_REMOTE_DIR', '/usr/local/lib/phoen-screen')
+REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
+                                '/etc/phoen-screen/layout.json')
+REMOTE_SERVICE = os.environ.get('PHOEN_REMOTE_SERVICE', 'phoen-screen')
+LOCAL_LAYOUT = os.path.join(ROOT, 'layouts', 'current.json')
+
+
+def sh(cmd, timeout=60):
+    p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                       timeout=timeout)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def cmd_serve(args):
+    port = args.port
+    os.environ['PHOEN_PORT'] = str(port)
+    os.environ.setdefault('PHOEN_DEVICE', DEVICE)
+    sys.path.insert(0, os.path.join(ROOT, 'sync'))
+    import server
+    server.main()
+
+
+def cmd_sync(args):
+    path = args.file or LOCAL_LAYOUT
+    if not os.path.exists(path):
+        print('no layout at %s' % path, file=sys.stderr)
+        return 1
+    with open(path) as f:
+        payload = json.dumps(json.load(f), ensure_ascii=False, indent=2)
+    tmp = '/tmp/phoen-layout.json'
+    with open(tmp, 'w') as f:
+        f.write(payload)
+    rc, out, err = sh(
+        'scp -q %s %s:%s && ssh %s "mkdir -p $(dirname %s) && cat %s > %s && '
+        'systemctl restart %s && systemctl is-active %s"'
+        % (tmp, DEVICE, tmp, DEVICE, REMOTE_LAYOUT, tmp, REMOTE_LAYOUT,
+           REMOTE_SERVICE, REMOTE_SERVICE))
+    os.unlink(tmp)
+    if rc == 0:
+        print('synced -> %s (%s active)' % (DEVICE, out))
+        return 0
+    print('sync failed: %s %s' % (out, err), file=sys.stderr)
+    return 1
+
+
+def cmd_status(args):
+    rc, out, err = sh(
+        'ssh %s "systemctl is-active %s; '
+        'cat /sys/class/backlight/backlight/brightness 2>/dev/null; '
+        'cat /sys/bus/iio/devices/iio:device0/in_illuminance_input '
+        '2>/dev/null"' % (DEVICE, REMOTE_SERVICE))
+    print(out or err)
+    return rc
+
+
+def cmd_shot(args):
+    """Pull the raw framebuffer off the device and turn it into a PNG."""
+    rc, out, err = sh('ssh %s "dd if=/dev/fb0 bs=4352 count=2160 2>/dev/null" '
+                       '| base64 -w0' % DEVICE, timeout=90)
+    if rc != 0 or not out:
+        print('capture failed: %s' % err, file=sys.stderr)
+        return 1
+    import base64
+    raw = base64.b64decode(out)
+    from renderer import render as R
+    from PIL import Image
+    stride = 4352
+    img = Image.frombytes('RGBA', (1088, 2160), raw, 'raw', 'BGRA', stride, 1)
+    img = img.crop((0, 0, 1080, 2160)).convert('RGB')
+    img.save(args.out)
+    print('wrote %s' % args.out)
+    return 0
+
+
+def cmd_install(args):
+    """Copy renderer, fonts and the service unit onto the device."""
+    cmd = (
+        'ssh %s "mkdir -p %s"' % (DEVICE, REMOTE_DIR) + ' && ' +
+        'scp -q -r %s %s:%s/' % (os.path.join(ROOT, 'renderer'), DEVICE,
+                                 REMOTE_DIR) + ' && ' +
+        'scp -q -r %s %s:%s/' % (os.path.join(ROOT, 'assets'), DEVICE,
+                                 REMOTE_DIR) + ' && ' +
+        'scp -q %s %s:/etc/systemd/system/%s.service' % (
+            os.path.join(ROOT, 'systemd', 'phoen-screen.service'), DEVICE,
+            REMOTE_SERVICE) + ' && ' +
+        'ssh %s "systemctl daemon-reload && systemctl enable %s && '
+        'systemctl restart %s && systemctl is-active %s"'
+        % (DEVICE, REMOTE_SERVICE, REMOTE_SERVICE, REMOTE_SERVICE)
+    )
+    rc, out, err = sh(cmd, timeout=120)
+    if rc == 0:
+        print('installed on %s (%s active)' % (DEVICE, out))
+        return 0
+    print('install failed: %s %s' % (out, err), file=sys.stderr)
+    return 1
+
+
+def cmd_render(args):
+    from renderer import layout as L
+    from renderer import render as R
+    path = args.file or LOCAL_LAYOUT
+    with open(path) as f:
+        lay = L.normalize(json.load(f))
+    img = R.render(args.orientation, lay, {'battery': 76})
+    img.save(args.out)
+    print('wrote %s (%dx%d)' % (args.out, img.size[0], img.size[1]))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='phoen-screen')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('serve', help='start the editor')
+    p.add_argument('--port', type=int, default=8787)
+    p.set_defaults(fn=cmd_serve)
+
+    p = sub.add_parser('sync', help='push the layout to the device')
+    p.add_argument('--file')
+    p.set_defaults(fn=cmd_sync)
+
+    p = sub.add_parser('status', help='device status')
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser('shot', help='capture the device screen to a PNG')
+    p.add_argument('--out', default='shot.png')
+    p.set_defaults(fn=cmd_shot)
+
+    p = sub.add_parser('install', help='install onto the device')
+    p.set_defaults(fn=cmd_install)
+
+    p = sub.add_parser('render', help='render a layout to a PNG locally')
+    p.add_argument('--file')
+    p.add_argument('--orientation', default='portrait',
+                   choices=['portrait', 'landscape'])
+    p.add_argument('--out', default='preview.png')
+    p.set_defaults(fn=cmd_render)
+
+    args = ap.parse_args()
+    sys.exit(args.fn(args))
+
+
+if __name__ == '__main__':
+    main()

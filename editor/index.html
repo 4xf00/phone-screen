@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phoen-screen · vince 屏幕设计</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>phoen-screen</h1>
+  <div class="seg" id="orient-switch">
+    <button data-orient="portrait" class="active">竖屏</button>
+    <button data-orient="landscape">横屏</button>
+  </div>
+  <div class="spacer"></div>
+  <span class="status" id="status">—</span>
+  <button id="btn-preview-refresh" class="ghost" title="刷新预览">刷新</button>
+  <button id="btn-sync" class="primary">同步到 vince</button>
+</header>
+
+<main>
+  <aside class="panel left">
+    <h2>元素</h2>
+    <div class="add-row">
+      <button data-add="digits">+ 七段数字</button>
+      <button data-add="text">+ 文本</button>
+      <button data-add="rect">+ 矩形</button>
+    </div>
+    <ul id="element-list"></ul>
+    <h2>提示</h2>
+    <p class="hint">
+      可用变量：<code>{HH}</code> <code>{MM}</code> <code>{SS}</code>
+      <code>{DATE}</code> <code>{TIME}</code> <code>{WEEK}</code>
+      <code>{BATT}</code> <code>{BATT_ICON}</code>
+    </p>
+    <p class="hint">在预览图上拖动元素即可调整位置。</p>
+  </aside>
+
+  <section class="stage">
+    <div id="stage-wrap">
+      <img id="preview" alt="预览">
+      <div id="overlay"></div>
+    </div>
+  </section>
+
+  <aside class="panel right">
+    <h2>属性</h2>
+    <div id="props"></div>
+  </aside>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
