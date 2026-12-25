@@ -1,156 +1,121 @@
 # phoen-screen
 
-Design the screen of **vince** (a postmarketOS phone, msm8953) in your
-browser, then push the design to the device with one button.
-
-The phone has no desktop environment. Its screen is painted by writing
-pixels straight into `/dev/fb0` (1080x2160, 32bpp). `phoen-screen` puts a
-small editor in front of that: you drag elements around, see the result
-rendered live, and sync it over SSH.
+Design and run a multi-screen smart desk display & voice assistant on **vince**
+(Redmi 5 Plus / msm8953, Debian 13 aarch64), painting pixels straight into
+`/dev/fb0` (1080×2160, 32bpp) with zero desktop environment.
 
 ```
-   ┌──────────────────┐   http://127.0.0.1:8787    ┌──────────────────┐
-   │  phoen-screen    │──────────────────────────────▶│  vince           │
-   │  editor (browser)│   JSON layout over ssh       │  phoen-screen   │
-   │  renders preview │                               │  service → /dev/fb0
-   └──────────────────┘                               └──────────────────┘
-         ▲
-         │  same renderer/render.py
-         └────────────── shared code, one implementation
+   ┌──────────────────┐   http://127.0.0.1:8787    ┌──────────────────────────────────┐
+   │  phoen-screen    │───────────────────────────▶│  vince                           │
+   │  editor (browser)│   JSON layout over ssh     │  phoen-screen.service → /dev/fb0 │
+   │  renders preview │                            │  phoen-voice.service (Gemini)    │
+   └──────────────────┘                            │    ├─ sherpa-onnx wake ("小豆小豆") │
+         ▲                                         │    ├─ Holographic SQLite+HRR mem   │
+         │  same renderer/render.py                │    ├─ ncm-cli + mpv (BT speaker)   │
+         └────────────── shared code               │    └─ Doubao CLI agent delegation  │
+                                                   └──────────────────────────────────┘
 ```
 
-The preview is not an approximation. The editor asks the server for a PNG,
-and the server renders it with `renderer/render.py` — the exact module the
-device daemon uses to paint the panel. If it looks right in the browser, it
-looks the same on the phone.
+The browser preview uses `renderer/render.py` — the exact module the device
+daemon runs on `vince`. What you design in the browser matches the panel
+pixel-for-pixel.
+
+## Features
+
+### 5-Screen Smart Display (`phoen-screen.service`)
+Tap the left half of the touchscreen to go to the previous screen, or the right
+half for the next screen (auto-returns to Screen 1 after 5 min idle).
+
+1. **主时钟 (Clock)** — Swiss Railway / Braun / Chronograph / Minimal analog dials, plus 6 digital styles (`bevel`, `rounded`, `flip`, `matrix`, `minimal`, `outline`), refreshed every minute or second depending on the layout.
+2. **日历 (Calendar)** — Card / minimal / editorial monthly calendar with Chinese & English support, daily midnight refresh.
+3. **天气 (Weather)** — Live temperature & 7-day forecast via Open-Meteo (zero API key), bespoke 2× vector icons, city search (`/api/geocode`), daily refresh.
+4. **AI 额度 (Omarchy Agents)** — Displays AI subscription quotas, reset countdowns, and prepaid balances synced from the workstation via `phoen-screen sync-agents` (hourly timer).
+5. **音乐 (Music Control)** — Interactive turntable UI controlling `ncm-cli` + `mpv` directly over Unix sockets (~6 ms latency). Supports **Play/Pause, Prev, Next, Volume −/+, and Progress Seek** via touch hit-testing while keeping left/right screen switching outside controls.
+
+### Gemini Live Voice Assistant (`phoen-voice.service`)
+- **Dual trigger**:
+  - Local offline Chinese wake word via **sherpa-onnx** (`小豆小豆`, configurable with automatic Mandarin tone-3 sandhi expansion).
+  - Hardware **Volume Up / Down** button to start or stop a conversation anytime.
+- **Realtime audio**: Streams 16 kHz PCM from `hw:0,1` mic to Gemini Live (`realtimeInput.audio`, compatible with Gemini 2.5 / 3.x / 4 Live models) and plays 24 kHz PCM over Bluetooth speaker (`bluealsa`), suspending/resuming `mpv` automatically.
+- **Sci-Fi Nebula HUD**: Large cached cosmic nebula overlay with state-reactive colors (listening / speaking / tool / connecting / error), orbital waveform core, starfield particles, and wrapped Chinese subtitles.
+- **15 Local Tools + Google Search Grounding**:
+  - Music: `music_control`, `music_play`, `music_discover` (favorite playlist, daily recommendations, FM, named playlists), `music_like`
+  - Display & info: `switch_screen`, `screen_control` (brightness / auto-lux / power off), `get_device_info`
+  - Time: `set_timer`, `alarm_pomodoro` (persistent alarms & Pomodoro cycles)
+  - Dual-brain delegation: `doubao_agent` & `doubao_agent_status` (Hermes-style sync/background delegation to local `doubao` CLI with `--resume` session memory)
+  - Long-term memory: `memory_remember`, `memory_search`, `memory_forget` backed by **Holographic local memory** (`renderer/memory.py`: SQLite WAL + CJK bigram FTS5 + 512-dim NumPy HRR associative vectors + conflict detection)
+  - Session: `end_conversation`
 
 ## Quick start
 
 ```bash
 cd ~/Work/phoen-screen
 
-./phoen-screen install     # copy renderer + fonts + service to vince
-./phoen-screen serve       # editor at http://127.0.0.1:8787
+./phoen-screen install      # copy renderer, fonts, voice setup script & systemd units to vince
+./phoen-screen sync         # push layouts/current.json to vince
+./phoen-screen serve        # open editor at http://127.0.0.1:8787
 ```
 
-Open the URL, drag the clock around, press **同步到 vince**.
+Configure Gemini Live on the device (stored root-only in `/etc/phoen-screen/gemini.env`, `chmod 600`):
+
+```bash
+ssh vince
+phoen-voice-setup
+```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `./phoen-screen serve` | start the editor (also the preview/sync API) |
-| `./phoen-screen sync` | push `layouts/current.json` to the device and restart its service |
-| `./phoen-screen status` | device service state, backlight level, ambient light |
-| `./phoen-screen shot` | capture the live framebuffer to a PNG |
-| `./phoen-screen render` | render a layout to a PNG locally, no device needed |
-| `./phoen-screen install` | install renderer, fonts and the systemd unit on the device |
+| `./phoen-screen serve` | start the browser editor & preview/sync API |
+| `./phoen-screen sync` | push `layouts/current.json` to `vince` and restart display service |
+| `./phoen-screen sync-agents` | push latest Omarchy agent quota snapshot to `vince` |
+| `./phoen-screen status` | show device service state, backlight level, ambient light |
+| `./phoen-screen shot` | capture live `/dev/fb0` framebuffer to a PNG |
+| `./phoen-screen render` | render a layout/screen locally to PNG (no device needed) |
+| `./phoen-screen install` | install renderer, assets, setup script, and systemd units on `vince` |
 
-The device is reached over SSH as the `vince` host in `~/.ssh/config`.
-Override with `PHOEN_DEVICE=ssh user@host`.
-
-## The layout format
-
-A layout is plain JSON (`layouts/current.json`) with one section per
-orientation. The panel itself is always the portrait 1080x2160 framebuffer;
-landscape content is authored in a 2160x1080 space and rotated into the
-panel, so it reads upright when the phone is held sideways.
-
-```json
-{
-  "portrait": {
-    "background": "#07090c",
-    "elements": [
-      {"id": "clock", "type": "digits", "value": "{HH}:{MM}",
-       "x": 540, "y": 620, "height": 820, "color": "#e8f0ff",
-       "accent": "#ffb04a", "max_width": 1000},
-      {"id": "rule", "type": "rect", "x": 540, "y": 1660,
-       "w": 900, "h": 4, "color": "#202a38"},
-      {"id": "foot", "type": "text", "value": "{SS}  {DATE}  {BATT}",
-       "x": 540, "y": 1740, "size": 54, "color": "#a8b8ce"}
-    ]
-  },
-  "landscape": { "background": "#07090c", "elements": [] },
-  "brightness": {
-    "auto": true,
-    "min_ratio": 0.0,
-    "curve": [[0.0, 0.0], [1.0, 0.10], [3.0, 0.25], [6.0, 0.45],
-              [10.0, 0.70], [18.0, 1.0]]
-  }
-}
-```
-
-### Element types
-
-| Type | Keys | Notes |
-|---|---|---|
-| `digits` | `style`, `value`, `x`, `y`, `height`, `color`, `accent`, `weight`, `max_width`, `colon_style`, `colon_blink`, `ghost`, `glow`, `slant`, `card_color`, `border_color` | 6 styles: `bevel` (chamfered 7-seg), `rounded` (pill LED), `flip` (Solari split-flap cards), `matrix` (5×7 LED dot matrix), `minimal` (typographic), `outline` (neon tube) |
-| `analog` | `style`, `x`, `y`, `radius`, `color`, `accent`, `face_color`, `border_color`, `show_seconds`, `show_numbers`, `smooth_sweep`, `glow` | 4 dial styles: `swiss` (Mondaine), `braun`, `chronograph`, `minimal` |
-| `progress` | `shape`, `source`, `x`, `y`, `w`, `h`, `radius`, `thickness`, `segments`, `color`, `track_color`, `glow` | `shape`: `bar` / `ring` / `dots`; `source`: `seconds` / `minutes` / `day` / `battery` |
-| `text` | `value`, `x`, `y`, `size`, `color`, `align`, `font`, `letter_spacing`, `bg_color`, `border_color`, `pad_x`, `pad_y`, `radius` | `font`: `sans` / `bold` / `mono` / `mono_bold` / `cjk`; supports pill badges & tracking |
-| `rect` | `x`, `y`, `w`, `h`, `radius`, `color`, `border_color`, `border_width`, `opacity` | solid or rounded rectangle / divider |
-
-### Placeholders
-
-`{HH}` `{MM}` `{SS}` `{H12}` `{AMPM}` `{DATE}` `{DATE_CN}` `{YEAR}` `{MONTH_EN}`
-`{DAY}` `{TIME}` `{WEEK}` `{WEEK_EN}` `{BATT}` `{BATT_NUM}` `{BATT_ICON}`
-`{UPTIME}` — resolved on the device every frame, so the layout stays static.
+Override the SSH host with `PHOEN_DEVICE=user@host`.
 
 ## Hardware behaviour on the device
 
-The daemon (`renderer/daemon.py`) owns the things that are properties of the
-phone rather than of the design:
+- **Orientation** — `lsm6dsl` accelerometer polled in a background thread so I2C reads never block touch events.
+- **Ambient light & touch boost** — `ltrf216a` drives backlight via `brightness.curve`; touching the screen boosts brightness to 70% for 2 minutes before handing back to auto-lux.
+- **Power key** — toggles the backlight cleanly.
+- **Burn-in protection** — shifts the full frame ±28 px periodically (touch hit-testing compensates automatically).
+- **Adaptive refresh** — per-screen `refresh_seconds` (auto-inferred: `1s` for seconds, `5s` playing music / `60s` paused, `60s` minute clock, `3600s` agents, `86400s` midnight-aligned calendar/weather).
 
-- **Orientation** — the accelerometer (lsm6dsl) picks portrait / landscape /
-  reversed; the matching layout section is rendered and rotated into the panel.
-- **Power key** — toggles the backlight.
-- **Ambient light** — the LTRF216A sensor drives the backlight through the
-  `brightness.curve` mapping. On vince the light path is partly blocked, so
-  the sensor only reports under strong light; `min_ratio` sets the floor.
-- **Burn-in** — the whole frame is shifted a few pixels every few minutes.
-
-## Layout of this repo
+## Repository layout
 
 | Path | Purpose |
 |---|---|
-| `renderer/layout.py` | layout schema, defaults, brightness curve |
-| `renderer/presets.py` | 8 curated portrait + landscape clock face themes |
-| `renderer/render.py` | the shared renderer (PIL) — preview and device |
-| `renderer/daemon.py` | the device service: fb0, rotation, backlight, power key |
-| `sync/server.py` | editor API: preview PNG + element boxes, sync, status |
-| `editor/` | the browser editor (plain HTML/CSS/JS, no build step) |
-| `layouts/current.json` | the design that gets pushed to the device |
-| `systemd/phoen-screen.service` | the unit that runs on vince |
-| `assets/fonts/` | fonts used by both sides, so preview == device |
-| `tools/check_layout.py` | check a layout for overflow and bad centring |
-| `tools/test_rotation.py` | verify the rotation mapping against the original code |
+| `renderer/layout.py` | multi-screen schema, defaults, refresh cadence, brightness curve |
+| `renderer/presets.py` | clock themes & multi-screen templates (calendar, weather, agents, music) |
+| `renderer/render.py` | shared PIL renderer: clocks, widgets, music hitboxes, Nebula voice HUD |
+| `renderer/daemon.py` | display daemon: mmap fb0, sensors, touch dispatch, IPC commands |
+| `renderer/music.py` | zero-dep Unix socket client for `ncm-cli` + `mpv` |
+| `renderer/weather.py` | zero-dep Open-Meteo weather & geocoding client |
+| `renderer/agents.py` | Omarchy AI agent usage snapshot loader |
+| `renderer/voice.py` | Gemini Live WebSocket daemon, sherpa-onnx wake word, 15 tools, Doubao CLI bridge |
+| `renderer/memory.py` | Holographic local memory (SQLite FTS5 + CJK bigrams + NumPy HRR vectors) |
+| `sync/server.py` | workstation editor HTTP API |
+| `editor/` | browser editor (plain HTML/CSS/JS, no build step) |
+| `layouts/current.json` | active 5-screen layout pushed to `vince` |
+| `systemd/` | `phoen-screen.service`, `phoen-voice.service`, `phoen-screen-agents.{service,timer}` |
+| `tools/setup-gemini-key.sh` | interactive Gemini API key, model, voice & wake word setup wizard |
+| `tools/check_layout.py` | check layouts/presets for overflow, centring, overlaps |
+| `tools/test_rotation.py` | verify forward & inverse coordinate rotation across all 4 orientations |
 
 ## Checks
 
 ```bash
-python3 tools/check_layout.py            # geometry: overflow, centring, overlaps
-python3 tools/check_layout.py --presets  # validate all built-in clock themes
-python3 tools/test_rotation.py           # rotation mapping matches vince-clock
+python3 tools/check_layout.py
+python3 tools/check_layout.py --presets
+python3 tools/test_rotation.py
 ```
-
-`test_rotation.py` pins the panel rotation to the mapping of the original
-`vince-clock.py`, so the device keeps behaving exactly as before while the
-styling becomes editable.
-
-## Requirements
-
-Workstation: `python3` with Pillow, `ssh`/`scp`, the `vince` host in
-`~/.ssh/config`.
-
-Device: `python3-pil` and `fonts-dejavu-core` / `fonts-wqy-microhei`
-(installed by `phoen-screen install` if missing).
 
 ## Credits
 
-The framebuffer approach follows the same ideas as
-[kevinboone/fbclock](https://github.com/kevinboone/fbclock) (direct-to-framebuffer
-drawing with a stride that is not width*4) and
-[XtendedGreg/digital-clock-with-video](https://github.com/XtendedGreg/digital-clock-with-video)
-(a configuration file driving a clock on a framebuffer). The rotation
-mapping and the seven-segment face come from the original `vince-clock.py`
-that this project replaces.
+The framebuffer approach follows [kevinboone/fbclock](https://github.com/kevinboone/fbclock)
+and [XtendedGreg/digital-clock-with-video](https://github.com/XtendedGreg/digital-clock-with-video).
+Local Chinese wake word spotting uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
