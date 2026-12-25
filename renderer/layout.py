@@ -22,6 +22,7 @@ TOKENS = (
     '{DATE}', '{DATE_CN}', '{YEAR}', '{MONTH}', '{MONTH_EN}', '{DAY}',
     '{TIME}', '{WEEK}', '{WEEK_EN}', '{WEEK_NUM}',
     '{BATT}', '{BATT_NUM}', '{BATT_ICON}', '{UPTIME}',
+    '{TEMP}', '{WEATHER}', '{CITY}', '{HUMIDITY}', '{WIND}',
 )
 
 DIGIT_STYLES = ('bevel', 'rounded', 'flip', 'matrix', 'minimal', 'outline')
@@ -31,6 +32,8 @@ PROGRESS_SHAPES = ('bar', 'ring', 'dots')
 PROGRESS_SOURCES = ('seconds', 'minutes', 'day', 'battery')
 CALENDAR_STYLES = ('card', 'minimal', 'editorial')
 CALENDAR_HIGHLIGHTS = ('circle', 'pill', 'ring')
+WEATHER_MODES = ('full', 'current', 'forecast')
+WEATHER_STYLES = ('card', 'minimal', 'glass')
 BG_STYLES = ('solid', 'linear', 'radial', 'vignette')
 
 # font hint -> ordered list of file names to try inside the font directory
@@ -140,6 +143,28 @@ def _norm_element(el, index):
         el.setdefault('show_other_months', True)
         el.setdefault('show_grid', False)
         el.setdefault('radius', 28)
+    elif etype == 'weather':
+        el.setdefault('mode', 'full')
+        if el['mode'] not in WEATHER_MODES:
+            el['mode'] = 'full'
+        el.setdefault('style', 'card')
+        if el['style'] not in WEATHER_STYLES:
+            el['style'] = 'card'
+        el.setdefault('w', 940)
+        el.setdefault('h', 1520)
+        el.setdefault('city', '自动定位')
+        el.setdefault('lat', 31.2304)
+        el.setdefault('lon', 121.4737)
+        el.setdefault('auto_location', True)
+        el.setdefault('unit', 'C')
+        el.setdefault('lang', 'zh')
+        el.setdefault('accent', '#ffb04a')
+        el.setdefault('muted_color', '#7c8da8')
+        el.setdefault('card_color', '#0e1522')
+        el.setdefault('border_color', '#202d42')
+        el.setdefault('bar_low_color', '#4ea8ff')
+        el.setdefault('bar_high_color', '#ffb04a')
+        el.setdefault('radius', 30)
     elif etype == 'text':
         el.setdefault('size', 48)
         el.setdefault('letter_spacing', 0)
@@ -210,11 +235,20 @@ def normalize(layout):
     b.setdefault('auto', True)
     b.setdefault('min_ratio', 0.0)
     b.setdefault('curve', DEFAULT_CURVE)
+    b.setdefault('touch_boost_ratio', 0.70)
+    b.setdefault('touch_boost_seconds', 120)
+
+    auto_home = raw.get('auto_home_seconds', 300)
+    try:
+        auto_home = max(0, int(auto_home))
+    except Exception:
+        auto_home = 300
 
     out = {
         'screens': screens,
         'active_screen': active,
         'page_indicator': bool(raw.get('page_indicator', True)),
+        'auto_home_seconds': auto_home,
         'brightness': b,
     }
     return out

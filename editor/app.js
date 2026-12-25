@@ -7,7 +7,7 @@
 
 const SIZE = { portrait: [1080, 2160], landscape: [2160, 1080] };
 const SAFE_MARGIN = 28; // matches daemon.py SHIFT_RANGE
-const STORAGE_KEY = 'phoen-layout-v3';
+const STORAGE_KEY = 'phoen-layout-v4';
 
 const SWATCHES_FG = [
   '#edf3ff', '#f4f6fa', '#ffb04a', '#ff8c42',
@@ -23,6 +23,7 @@ const TYPE_LABEL = {
   digits: '数字',
   analog: '表盘',
   calendar: '日历',
+  weather: '天气',
   progress: '进度',
   text: '文本',
   rect: '形状',
@@ -56,6 +57,27 @@ const CALENDAR_HI_OPTS = [
   ['ring', '空心环'],
 ];
 
+const WEATHER_MODE_OPTS = [
+  ['full', '完整看板'],
+  ['current', '当前天气'],
+  ['forecast', '一周预报'],
+];
+
+const WEATHER_STYLE_OPTS = [
+  ['card', '卡片质感'],
+  ['minimal', '极简无框'],
+  ['glass', '半透磨砂'],
+];
+
+const QUICK_CITIES = [
+  ['北京', 39.9042, 116.4074],
+  ['上海', 31.2304, 121.4737],
+  ['广州', 23.1291, 113.2644],
+  ['深圳', 22.5431, 114.0579],
+  ['杭州', 30.2741, 120.1551],
+  ['成都', 30.5728, 104.0668],
+];
+
 const COLON_STYLE_OPTS = [
   ['dots', '圆点'],
   ['bars', '竖条'],
@@ -87,6 +109,7 @@ const TOKEN_CHIPS = [
   '{HH}:{MM}', '{HH}', '{MM}', '{SS}', '{DATE}',
   '{DATE_CN}', '{YEAR}', '{MONTH}', '{DAY}',
   '{WEEK}', '{WEEK_EN}', '{WEEK_NUM}', '{BATT}',
+  '{TEMP}', '{WEATHER}', '{CITY}',
 ];
 
 let state = {
@@ -268,12 +291,21 @@ function ensureLayoutShape() {
     }
   });
   if (state.layout.page_indicator === undefined) state.layout.page_indicator = true;
+  if (state.layout.auto_home_seconds === undefined) state.layout.auto_home_seconds = 300;
   if (!state.layout.brightness) {
     state.layout.brightness = {
       auto: true,
       min_ratio: 0,
+      touch_boost_ratio: 0.7,
+      touch_boost_seconds: 120,
       curve: [[0, 0], [1, 0.1], [3, 0.25], [6, 0.45], [10, 0.7], [18, 1]],
     };
+  }
+  if (state.layout.brightness.touch_boost_ratio === undefined) {
+    state.layout.brightness.touch_boost_ratio = 0.7;
+  }
+  if (state.layout.brightness.touch_boost_seconds === undefined) {
+    state.layout.brightness.touch_boost_seconds = 120;
   }
   state.screenIndex = Math.max(0, Math.min(state.layout.screens.length - 1, state.screenIndex));
   state.layout.active_screen = state.screenIndex;
@@ -649,6 +681,10 @@ function layerSummary(el) {
   if (el.type === 'calendar') {
     const found = CALENDAR_STYLE_OPTS.find(([k]) => k === el.style);
     return (found ? found[1] : '月历') + ` · ${Math.round(el.w || 920)}×${Math.round(el.h || 960)}`;
+  }
+  if (el.type === 'weather') {
+    const m = WEATHER_MODE_OPTS.find(([k]) => k === el.mode);
+    return `${el.auto_location ? '自动定位' : (el.city || '天气')} · ${m ? m[1] : ''}`;
   }
   if (el.type === 'progress') {
     const sh = PROGRESS_SHAPE_OPTS.find(([k]) => k === el.shape);
@@ -1156,6 +1192,141 @@ function renderProps() {
     c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
     propsEl.appendChild(c3);
 
+  } else if (el.type === 'weather') {
+    const cLoc = card('城市与定位');
+    cLoc.appendChild(switchRow('自动定位当前城市 (IP)', el, 'auto_location', true));
+
+    // City search via Open-Meteo Geocoding
+    const searchWrap = document.createElement('div');
+    const srow = document.createElement('div');
+    srow.className = 'geo-row';
+    const sinp = document.createElement('input');
+    sinp.type = 'text';
+    sinp.placeholder = '搜索城市，如 杭州 / 东京 / London';
+    const sbtn = document.createElement('button');
+    sbtn.type = 'button';
+    sbtn.textContent = '搜索';
+    const resBox = document.createElement('div');
+    resBox.className = 'geo-results';
+
+    async function doGeo() {
+      const q = sinp.value.trim();
+      if (!q) return;
+      sbtn.disabled = true;
+      sbtn.textContent = '…';
+      resBox.innerHTML = '';
+      try {
+        const r = await fetch(`/api/geocode?q=${encodeURIComponent(q)}&lang=${el.lang || 'zh'}`);
+        const list = await r.json();
+        if (!list.length) {
+          resBox.innerHTML = '<div class="empty-state">未找到匹配城市</div>';
+        } else {
+          list.forEach((item) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.innerHTML = `<span>${item.name}</span><span class="sub">${[item.admin, item.country].filter(Boolean).join(' · ')}</span>`;
+            b.onclick = () => {
+              el.city = item.name;
+              el.lat = item.lat;
+              el.lon = item.lon;
+              el.auto_location = false;
+              commit(true);
+              renderProps();
+              showToast(`已切换城市：${item.name}`, 'ok');
+            };
+            resBox.appendChild(b);
+          });
+        }
+      } catch (err) {
+        resBox.innerHTML = '<div class="empty-state">搜索失败</div>';
+      }
+      sbtn.disabled = false;
+      sbtn.textContent = '搜索';
+    }
+    sbtn.onclick = doGeo;
+    sinp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); doGeo(); }
+    });
+    srow.append(sinp, sbtn);
+    searchWrap.append(srow, resBox);
+    cLoc.appendChild(field('搜索全球城市', searchWrap));
+
+    // Quick city chips
+    const qRow = document.createElement('div');
+    qRow.className = 'token-row';
+    QUICK_CITIES.forEach(([cname, clat, clon]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'token-chip';
+      b.textContent = cname;
+      b.onclick = () => {
+        el.city = cname;
+        el.lat = clat;
+        el.lon = clon;
+        el.auto_location = false;
+        commit(true);
+        renderProps();
+        showToast(`已切换城市：${cname}`, 'ok');
+      };
+      qRow.appendChild(b);
+    });
+    cLoc.appendChild(field('常用城市快捷切换', qRow));
+
+    if (!el.auto_location) {
+      const cityInp = document.createElement('input');
+      cityInp.type = 'text';
+      cityInp.value = el.city || '';
+      cityInp.oninput = () => { el.city = cityInp.value; commit(false); };
+      cityInp.onchange = () => pushHistory();
+      cLoc.appendChild(field('显示名称', cityInp));
+
+      const ll = document.createElement('div');
+      ll.className = 'field row';
+      const dlat = document.createElement('div');
+      dlat.appendChild(field('纬度 Lat', numInput(el, 'lat', -90, 90, 0.01)));
+      const dlon = document.createElement('div');
+      dlon.appendChild(field('经度 Lon', numInput(el, 'lon', -180, 180, 0.01)));
+      ll.append(dlat, dlon);
+      cLoc.appendChild(ll);
+    }
+    propsEl.appendChild(cLoc);
+
+    const c1 = card('天气样式与内容');
+    c1.appendChild(chipGroup('展示模式', el, 'mode', WEATHER_MODE_OPTS, 3));
+    c1.appendChild(chipGroup('视觉风格', el, 'style', WEATHER_STYLE_OPTS, 3, true));
+    c1.appendChild(chipGroup('温度单位', el, 'unit', [['C', '°C 摄氏'], ['F', '°F 华氏']], 2));
+    c1.appendChild(chipGroup('语言', el, 'lang', [['zh', '中文'], ['en', 'English']], 2));
+    propsEl.appendChild(c1);
+
+    const c2 = card('位置与尺寸');
+    const xy = document.createElement('div');
+    xy.className = 'field row';
+    const ax = document.createElement('div');
+    ax.appendChild(field('X', numInput(el, 'x', 0, W)));
+    const ay = document.createElement('div');
+    ay.appendChild(field('Y', numInput(el, 'y', 0, H)));
+    xy.append(ax, ay);
+    c2.appendChild(xy);
+    c2.appendChild(sliderField('宽度 (px)', el, 'w', 340, W - 20, 10));
+    c2.appendChild(sliderField('高度 (px)', el, 'h', 260, H - 60, 10));
+    if (el.style !== 'minimal') {
+      c2.appendChild(sliderField('卡片圆角', el, 'radius', 0, 64, 2));
+    }
+    propsEl.appendChild(c2);
+
+    const c3 = card('配色方案');
+    c3.appendChild(colorField('主文字色', el, 'color', SWATCHES_FG));
+    c3.appendChild(colorField('强调色', el, 'accent', SWATCHES_FG));
+    c3.appendChild(colorField('低温条色', el, 'bar_low_color', SWATCHES_FG));
+    c3.appendChild(colorField('高温条色', el, 'bar_high_color', SWATCHES_FG));
+    c3.appendChild(colorField('弱化说明色', el, 'muted_color', SWATCHES_FG));
+    if (el.style !== 'minimal') {
+      c3.appendChild(colorField('卡片底色', el, 'card_color', SWATCHES_BG));
+      c3.appendChild(colorField('卡片边框', el, 'border_color', SWATCHES_BG));
+    }
+    c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
+    propsEl.appendChild(c3);
+
   } else if (el.type === 'progress') {
     const c1 = card('进度样式与数据源');
     c1.appendChild(chipGroup('形态', el, 'shape', PROGRESS_SHAPE_OPTS, 3, true));
@@ -1278,6 +1449,10 @@ function renderCanvasProps() {
 
   const c0 = card('多屏设置');
   c0.appendChild(switchRow('底部显示多屏页码圆点', state.layout, 'page_indicator'));
+  c0.appendChild(chipGroup('无操作自动返回第 1 屏', state.layout, 'auto_home_seconds', [
+    [0, '关闭'], [60, '1 分钟'], [180, '3 分钟'],
+    [300, '5 分钟'], [600, '10 分钟'], [900, '15 分钟'],
+  ], 3));
   const nameInp = document.createElement('input');
   nameInp.type = 'text';
   nameInp.value = scr.name || '';
@@ -1300,6 +1475,10 @@ function renderCanvasProps() {
   const c2 = card('环境光自动亮度');
   c2.appendChild(switchRow('启用自动背光 (LTRF216A)', b, 'auto'));
   c2.appendChild(sliderField('最低亮度下限', b, 'min_ratio', 0, 0.5, 0.02));
+  c2.appendChild(sliderField('点屏临时提亮目标', b, 'touch_boost_ratio', 0, 1.0, 0.05));
+  c2.appendChild(chipGroup('提亮后恢复光感时长', b, 'touch_boost_seconds', [
+    [0, '关闭'], [60, '1 分钟'], [120, '2 分钟'], [300, '5 分钟'],
+  ], 4));
 
   const svgHost = document.createElement('div');
   svgHost.innerHTML = buildCurveSvg(b.curve || []);
@@ -1514,10 +1693,10 @@ function startDrag(ev, el, origBox, scale) {
       } else if (el.type === 'analog') {
         el.radius = Math.round(Math.max(80, Math.min(540, origR + Math.max(dx, dy) * 0.6)));
         dragHud.textContent = `半径 ${el.radius}px`;
-      } else if (el.type === 'calendar') {
-        el.w = Math.round(Math.max(300, Math.min(W - 20, origW + dx * 2)));
-        el.h = Math.round(Math.max(300, Math.min(H - 40, origRectH + dy)));
-        dragHud.textContent = `月历 ${el.w} × ${el.h}`;
+      } else if (el.type === 'calendar' || el.type === 'weather') {
+        el.w = Math.round(Math.max(320, Math.min(W - 20, origW + dx * 2)));
+        el.h = Math.round(Math.max(260, Math.min(H - 40, origRectH + dy)));
+        dragHud.textContent = `${TYPE_LABEL[el.type]} ${el.w} × ${el.h}`;
       } else if (el.type === 'progress' && el.shape === 'ring') {
         el.radius = Math.round(Math.max(40, Math.min(540, origR + Math.max(dx, dy) * 0.6)));
         dragHud.textContent = `半径 ${el.radius}px`;
@@ -1632,6 +1811,19 @@ function addElement(type) {
       highlight_style: 'circle', show_header: true,
       show_other_months: true, show_grid: true, radius: 28,
       opacity: 1.0, visible: true,
+    };
+  } else if (type === 'weather') {
+    const isLand = state.orientation === 'landscape';
+    el = {
+      id, type: 'weather', mode: 'full', style: 'card',
+      x: Math.round(W / 2), y: isLand ? 60 : 230,
+      w: isLand ? 1960 : 950, h: isLand ? 865 : 1740,
+      city: '自动定位', lat: 31.2304, lon: 121.4737, auto_location: true,
+      unit: 'C', lang: 'zh', align: 'center',
+      color: '#edf4ff', accent: '#ffb04a', muted_color: '#7c8fa8',
+      card_color: '#0d1522', border_color: '#1f2d44',
+      bar_low_color: '#4ea8ff', bar_high_color: '#ffb04a',
+      radius: 30, opacity: 1.0, visible: true,
     };
   } else if (type === 'progress') {
     el = {

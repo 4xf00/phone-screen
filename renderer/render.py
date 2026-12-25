@@ -18,6 +18,7 @@ import os
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from . import layout as L
+from . import weather as WAPI
 
 FONT_DIR = os.environ.get(
     'PHOEN_FONT_DIR',
@@ -29,6 +30,8 @@ _bg_cache = OrderedDict()
 _dial_cache = OrderedDict()
 _digits_cache = OrderedDict()
 _cal_cache = OrderedDict()
+_weather_cache = OrderedDict()
+_icon_cache = OrderedDict()
 _CACHE_MAX = 16
 
 # 7-segment bitmaps
@@ -249,6 +252,17 @@ def resolve_tokens(value, ctx):
         out = out.replace('{BATT_ICON}', '')
     up = ctx.get('uptime')
     out = out.replace('{UPTIME}', up if up else '')
+    if any(k in out for k in ('{TEMP}', '{WEATHER}', '{CITY}', '{HUMIDITY}', '{WIND}')):
+        wx = ctx.get('weather') or WAPI.get_weather(
+            None, now=now, blocking=bool(ctx.get('weather_blocking', False)))
+        cur = (wx or {}).get('current') or {}
+        t_val = cur.get('temp')
+        cond_zh, _ = WAPI.weather_meta(cur.get('code', 0), cur.get('is_day', 1), 'zh')
+        out = out.replace('{TEMP}', ('%d°' % int(round(t_val))) if t_val is not None else '--')
+        out = out.replace('{WEATHER}', cond_zh)
+        out = out.replace('{CITY}', (wx or {}).get('city') or '')
+        out = out.replace('{HUMIDITY}', '%d%%' % int(cur.get('humidity', 0)))
+        out = out.replace('{WIND}', '%.0f km/h' % float(cur.get('wind', 0.0)))
     return out
 
 
@@ -1814,6 +1828,530 @@ def _render_calendar_layer(now, w, h, style, lang, week_start, color, accent,
     return layer
 
 
+# ---------------------------------------------------------------------------
+# Vector Weather Icons & Weather / 7-Day Forecast Widget (cached)
+# ---------------------------------------------------------------------------
+
+def _fmt_temp(val_c, unit='C'):
+    v = float(val_c)
+    if unit == 'F':
+        v = v * 9.0 / 5.0 + 32.0
+    return '%d°' % int(round(v))
+
+
+def _draw_cloud_shape(d, cx, cy, scale, fill, shadow_fill=None):
+    """Draw a sculpted modern cloud centred around (cx, cy)."""
+    s = float(scale)
+    # Optional subtle back/lower shadow lobe
+    if shadow_fill:
+        d.rounded_rectangle(
+            (cx - 0.44 * s, cy - 0.02 * s, cx + 0.44 * s, cy + 0.30 * s),
+            radius=0.16 * s, fill=shadow_fill)
+    # Main cloud lobes
+    lobes = [
+        (cx - 0.20 * s, cy + 0.04 * s, 0.22 * s),
+        (cx - 0.03 * s, cy - 0.11 * s, 0.27 * s),
+        (cx + 0.21 * s, cy + 0.03 * s, 0.21 * s),
+    ]
+    for lx, ly, lr in lobes:
+        d.ellipse((lx - lr, ly - lr, lx + lr, ly + lr), fill=fill)
+    d.rounded_rectangle(
+        (cx - 0.42 * s, cy - 0.02 * s, cx + 0.42 * s, cy + 0.26 * s),
+        radius=0.14 * s, fill=fill)
+
+
+def _weather_icon(icon_key, size):
+    """Render a crisp 2x anti-aliased vector weather icon (cached)."""
+    size = max(24, int(round(size)))
+    key = (icon_key, size)
+    if key in _icon_cache:
+        _icon_cache.move_to_end(key)
+        return _icon_cache[key]
+
+    ss = 2
+    S = size * ss
+    im = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    cx = cy = S * 0.5
+
+    sun_c = (255, 194, 68, 255)
+    sun_hi = (255, 232, 148, 255)
+    cloud_c = (218, 230, 246, 255)
+    cloud_sh = (146, 168, 198, 220)
+    storm_c = (156, 174, 202, 255)
+    rain_c = (86, 186, 255, 255)
+    snow_c = (216, 242, 255, 255)
+    bolt_c = (255, 208, 72, 255)
+
+    if icon_key == 'sun':
+        r_core = S * 0.23
+        r_in = S * 0.32
+        r_out = S * 0.42
+        ray_w = max(4, int(round(S * 0.055)))
+        for i in range(8):
+            ang = math.radians(i * 45.0)
+            p0 = (cx + math.cos(ang) * r_in, cy + math.sin(ang) * r_in)
+            p1 = (cx + math.cos(ang) * r_out, cy + math.sin(ang) * r_out)
+            _draw_capsule(d, p0, p1, ray_w, sun_c)
+        d.ellipse((cx - r_core, cy - r_core, cx + r_core, cy + r_core),
+                  fill=sun_c)
+        r_hi = r_core * 0.62
+        d.ellipse((cx - r_hi * 1.15, cy - r_hi * 1.15,
+                   cx + r_hi * 0.75, cy + r_hi * 0.75), fill=sun_hi)
+
+    elif icon_key == 'moon':
+        # Crescent moon carved via alpha mask
+        moon_mask = Image.new('L', (S, S), 0)
+        md = ImageDraw.Draw(moon_mask)
+        mr = S * 0.32
+        mcx, mcy = cx - S * 0.04, cy + S * 0.02
+        md.ellipse((mcx - mr, mcy - mr, mcx + mr, mcy + mr), fill=255)
+        cut_r = mr * 0.88
+        md.ellipse((mcx + mr * 0.42 - cut_r, mcy - mr * 0.34 - cut_r,
+                    mcx + mr * 0.42 + cut_r, mcy - mr * 0.34 + cut_r), fill=0)
+        moon_fill = Image.new('RGBA', (S, S), (242, 226, 174, 255))
+        im.paste(moon_fill, (0, 0), moon_mask)
+        # Two tiny 4-point sparkles
+        for sx, sy, sr in ((cx + S * 0.23, cy - S * 0.24, S * 0.075),
+                           (cx + S * 0.32, cy - S * 0.06, S * 0.045)):
+            d.polygon([
+                (sx, sy - sr), (sx + sr * 0.35, sy - sr * 0.35),
+                (sx + sr, sy), (sx + sr * 0.35, sy + sr * 0.35),
+                (sx, sy + sr), (sx - sr * 0.35, sy + sr * 0.35),
+                (sx - sr, sy), (sx - sr * 0.35, sy - sr * 0.35),
+            ], fill=(255, 240, 196, 235))
+
+    elif icon_key == 'partly_cloudy':
+        scx, scy = cx + S * 0.14, cy - S * 0.15
+        sr = S * 0.17
+        ray_w = max(3, int(round(S * 0.042)))
+        for i in range(8):
+            ang = math.radians(i * 45.0)
+            p0 = (scx + math.cos(ang) * (sr * 1.3), scy + math.sin(ang) * (sr * 1.3))
+            p1 = (scx + math.cos(ang) * (sr * 1.72), scy + math.sin(ang) * (sr * 1.72))
+            _draw_capsule(d, p0, p1, ray_w, sun_c)
+        d.ellipse((scx - sr, scy - sr, scx + sr, scy + sr), fill=sun_c)
+        _draw_cloud_shape(d, cx - S * 0.05, cy + S * 0.12, S * 0.86,
+                          cloud_c, cloud_sh)
+
+    elif icon_key == 'cloud':
+        _draw_cloud_shape(d, cx, cy + S * 0.04, S * 0.94, cloud_c, cloud_sh)
+
+    elif icon_key == 'fog':
+        _draw_cloud_shape(d, cx, cy - S * 0.08, S * 0.86, cloud_c, cloud_sh)
+        bar_w = max(4, int(round(S * 0.055)))
+        for idx, (lx, rx, yy) in enumerate((
+            (0.18, 0.82, 0.67),
+            (0.24, 0.76, 0.79),
+            (0.30, 0.70, 0.90),
+        )):
+            _draw_capsule(d, (S * lx, S * yy), (S * rx, S * yy), bar_w,
+                          (168, 188, 214, 215 - idx * 35))
+
+    elif icon_key in ('drizzle', 'rain', 'heavy_rain'):
+        _draw_cloud_shape(d, cx, cy - S * 0.11, S * 0.86,
+                          storm_c if icon_key == 'heavy_rain' else cloud_c,
+                          cloud_sh)
+        if icon_key == 'drizzle':
+            drops = [(0.36, 0.66, 0.10), (0.56, 0.68, 0.10)]
+        elif icon_key == 'rain':
+            drops = [(0.31, 0.64, 0.14), (0.49, 0.68, 0.16), (0.67, 0.64, 0.14)]
+        else:
+            drops = [(0.26, 0.62, 0.18), (0.42, 0.66, 0.20),
+                     (0.58, 0.62, 0.18), (0.74, 0.66, 0.18)]
+        dw = max(4, int(round(S * 0.058)))
+        for fx, fy, ln in drops:
+            p0 = (S * fx, S * fy)
+            p1 = (S * (fx - ln * 0.36), S * (fy + ln))
+            _draw_capsule(d, p0, p1, dw, rain_c)
+
+    elif icon_key == 'snow':
+        _draw_cloud_shape(d, cx, cy - S * 0.12, S * 0.86, cloud_c, cloud_sh)
+        for fx, fy, fr in (
+            (0.31, 0.68, 0.048), (0.50, 0.72, 0.052), (0.69, 0.68, 0.048),
+            (0.40, 0.84, 0.040), (0.60, 0.84, 0.040),
+        ):
+            r = S * fr
+            d.ellipse((S * fx - r, S * fy - r, S * fx + r, S * fy + r),
+                      fill=snow_c)
+
+    else:  # thunder
+        _draw_cloud_shape(d, cx, cy - S * 0.13, S * 0.88, storm_c,
+                          (102, 118, 146, 230))
+        # Sharp golden lightning bolt
+        bolt = [
+            (S * 0.52, S * 0.49),
+            (S * 0.39, S * 0.71),
+            (S * 0.50, S * 0.71),
+            (S * 0.44, S * 0.92),
+            (S * 0.65, S * 0.65),
+            (S * 0.53, S * 0.65),
+            (S * 0.61, S * 0.49),
+        ]
+        d.polygon(bolt, fill=bolt_c)
+        dw = max(3, int(round(S * 0.045)))
+        _draw_capsule(d, (S * 0.28, S * 0.66), (S * 0.23, S * 0.80), dw, rain_c)
+        _draw_capsule(d, (S * 0.74, S * 0.66), (S * 0.69, S * 0.80), dw, rain_c)
+
+    out = im.resize((size, size), Image.BILINEAR)
+    _cache_put(_icon_cache, key, out)
+    return out
+
+
+def _draw_temp_range_bar(d, x0, y_mid, bar_w, bar_h, p0, p1, track_rgb,
+                         low_rgb, high_rgb):
+    r = max(2, bar_h // 2)
+    y0 = y_mid - bar_h * 0.5
+    y1 = y_mid + bar_h * 0.5
+    d.rounded_rectangle((x0, y0, x0 + bar_w, y1), radius=r,
+                        fill=rgba(track_rgb, 1.0))
+    fx0 = x0 + max(0.0, min(1.0, p0)) * bar_w
+    fx1 = x0 + max(0.0, min(1.0, p1)) * bar_w
+    if fx1 - fx0 < bar_h:
+        mid = (fx0 + fx1) * 0.5
+        fx0 = max(x0, mid - bar_h * 0.5)
+        fx1 = min(x0 + bar_w, fx0 + bar_h)
+    # Render smooth multi-step thermal gradient capsule
+    steps = max(4, min(16, int((fx1 - fx0) / 8) + 2))
+    seg_w = (fx1 - fx0) / float(steps)
+    for i in range(steps):
+        t = (p0 + (p1 - p0) * ((i + 0.5) / float(steps)))
+        col = blend_rgb(low_rgb, high_rgb, t)
+        sx0 = fx0 + i * seg_w
+        sx1 = sx0 + seg_w + 1.5
+        if i == 0:
+            d.rounded_rectangle((sx0, y0, min(fx1, sx1 + r), y1), radius=r,
+                                fill=rgba(col, 1.0))
+        elif i == steps - 1:
+            d.rounded_rectangle((max(fx0, sx0 - r), y0, fx1, y1), radius=r,
+                                fill=rgba(col, 1.0))
+        else:
+            d.rectangle((sx0, y0, sx1, y1), fill=rgba(col, 1.0))
+
+
+def _draw_weather_card_bg(d, x0, y0, x1, y1, style, card_rgb, border_rgb, rad):
+    if style == 'minimal':
+        return
+    cr = min(rad, int(min(x1 - x0, y1 - y0) // 4))
+    alpha = 0.96 if style == 'card' else 0.78
+    d.rounded_rectangle((x0, y0, x1, y1), radius=cr,
+                        fill=rgba(card_rgb, alpha),
+                        outline=rgba(border_rgb, 0.95), width=2)
+    if cr < (x1 - x0) // 2:
+        d.line([(x0 + cr, y0 + 1), (x1 - cr, y0 + 1)],
+               fill=rgba(blend_rgb(border_rgb, (255, 255, 255), 0.25), 0.45),
+               width=1)
+
+
+def _draw_current_panel(layer, d, rect, wx, style, lang, unit, color, accent,
+                        muted_rgb, card_rgb, border_rgb, rad):
+    x0, y0, x1, y1 = rect
+    pw, ph = x1 - x0, y1 - y0
+    _draw_weather_card_bg(d, x0, y0, x1, y1, style, card_rgb, border_rgb, rad)
+
+    pad_x = max(24, int(round(pw * 0.055)))
+    pad_y = max(20, int(round(ph * 0.065)))
+    cur = wx.get('current') or {}
+    daily = wx.get('daily') or []
+    city = wx.get('city') or '上海'
+    cond_txt, icon_key = WAPI.weather_meta(
+        cur.get('code', 0), cur.get('is_day', 1), lang=lang)
+
+    # Top row: city + live/demo pill
+    top_y = y0 + pad_y
+    f_city = load_font('cjk' if lang == 'zh' else 'bold',
+                       max(26, int(round(min(pw * 0.052, ph * 0.085)))))
+    f_tag = load_font('cjk' if lang == 'zh' else 'mono',
+                      max(18, int(round(min(pw * 0.028, ph * 0.044)))))
+    # Small accent pin dot before city
+    dot_r = max(5, int(round(min(pw, ph) * 0.011)))
+    d.ellipse((x0 + pad_x, top_y + dot_r * 1.4,
+               x0 + pad_x + dot_r * 2, top_y + dot_r * 3.4),
+              fill=rgba(accent, 1.0))
+    d.text((x0 + pad_x + dot_r * 3.5, top_y + dot_r * 2.4), city,
+           font=f_city, fill=rgba(color, 1.0), anchor='lm')
+
+    if wx.get('demo'):
+        tag_txt = '离线预览' if lang == 'zh' else 'PREVIEW'
+    else:
+        ft = wx.get('fetched_at')
+        if ft:
+            tm = datetime.datetime.fromtimestamp(ft).strftime('%H:%M')
+            tag_txt = ('更新 ' + tm) if lang == 'zh' else ('UPD ' + tm)
+        else:
+            tag_txt = '实时' if lang == 'zh' else 'LIVE'
+    d.text((x1 - pad_x, top_y + dot_r * 2.4), tag_txt,
+           font=f_tag, fill=rgba(muted_rgb, 0.9), anchor='rm')
+
+    # Center Hero: Weather Icon + Giant Temp + Condition
+    mid_top = top_y + max(52, int(round(ph * 0.13)))
+    stat_h = max(78, int(round(ph * 0.21)))
+    mid_bot = y1 - pad_y - stat_h
+    mid_h = max(120, mid_bot - mid_top)
+    mid_cy = mid_top + mid_h * 0.48
+
+    icon_sz = max(72, int(round(min(pw * 0.25, mid_h * 0.72))))
+    icon_im = _weather_icon(icon_key, icon_sz)
+    icon_x = int(round(x0 + pad_x + pw * 0.02))
+    icon_y = int(round(mid_cy - icon_sz * 0.52))
+    layer.paste(icon_im, (icon_x, icon_y), icon_im)
+
+    temp_str = _fmt_temp(cur.get('temp', 0), unit)
+    temp_sz = max(56, int(round(min(pw * 0.20, mid_h * 0.56))))
+    f_temp = load_font('bold', temp_sz)
+    text_x = icon_x + icon_sz + max(20, int(round(pw * 0.045)))
+    d.text((text_x, mid_cy - mid_h * 0.14), temp_str,
+           font=f_temp, fill=rgba(color, 1.0), anchor='lm')
+
+    f_cond = load_font('cjk' if lang == 'zh' else 'bold',
+                       max(24, int(round(min(pw * 0.048, mid_h * 0.16)))))
+    hi_lo = ''
+    if daily:
+        d0 = daily[0]
+        if lang == 'zh':
+            hi_lo = '  ·  %s ~ %s' % (_fmt_temp(d0['tmin'], unit),
+                                      _fmt_temp(d0['tmax'], unit))
+        else:
+            hi_lo = '  ·  L:%s  H:%s' % (_fmt_temp(d0['tmin'], unit),
+                                         _fmt_temp(d0['tmax'], unit))
+    d.text((text_x + 4, mid_cy + mid_h * 0.26), cond_txt + hi_lo,
+           font=f_cond, fill=rgba(accent, 0.96), anchor='lm')
+
+    # Bottom 3 Telemetry Stat Tiles
+    stat_y0 = y1 - pad_y - stat_h
+    d.line([(x0 + pad_x, stat_y0), (x1 - pad_x, stat_y0)],
+           fill=rgba(border_rgb, 0.75), width=1)
+
+    precip0 = daily[0].get('precip', 0) if daily else 0
+    if lang == 'zh':
+        stats = [
+            ('体感温度', _fmt_temp(cur.get('apparent', cur.get('temp', 0)), unit)),
+            ('相对湿度', '%d%%' % int(cur.get('humidity', 0))),
+            ('风速 / 降水', '%.0fkm/h · %d%%' % (float(cur.get('wind', 0)), precip0)),
+        ]
+    else:
+        stats = [
+            ('FEELS LIKE', _fmt_temp(cur.get('apparent', cur.get('temp', 0)), unit)),
+            ('HUMIDITY', '%d%%' % int(cur.get('humidity', 0))),
+            ('WIND / RAIN', '%.0fkm/h · %d%%' % (float(cur.get('wind', 0)), precip0)),
+        ]
+
+    col_w = (pw - pad_x * 2) / 3.0
+    f_slbl = load_font('cjk' if lang == 'zh' else 'bold',
+                       max(16, int(round(min(col_w * 0.11, stat_h * 0.24)))))
+    f_sval = load_font('mono_bold',
+                       max(20, int(round(min(col_w * 0.145, stat_h * 0.34)))))
+    for i, (lbl, val) in enumerate(stats):
+        scx = x0 + pad_x + (i + 0.5) * col_w
+        if i > 0:
+            sx = x0 + pad_x + i * col_w
+            d.line([(sx, stat_y0 + 16), (sx, y1 - pad_y - 6)],
+                   fill=rgba(border_rgb, 0.5), width=1)
+        d.text((scx, stat_y0 + stat_h * 0.34), lbl, font=f_slbl,
+               fill=rgba(muted_rgb, 0.95), anchor='mm')
+        d.text((scx, stat_y0 + stat_h * 0.72), val, font=f_sval,
+               fill=rgba(color, 0.96), anchor='mm')
+
+
+def _draw_forecast_panel(layer, d, rect, wx, style, lang, unit, color, accent,
+                         muted_rgb, card_rgb, border_rgb, low_rgb, high_rgb,
+                         rad):
+    x0, y0, x1, y1 = rect
+    pw, ph = x1 - x0, y1 - y0
+    _draw_weather_card_bg(d, x0, y0, x1, y1, style, card_rgb, border_rgb, rad)
+
+    pad_x = max(24, int(round(pw * 0.045)))
+    pad_y = max(20, int(round(ph * 0.04)))
+    daily = (wx.get('daily') or [])[:7]
+    if not daily:
+        return
+
+    # Header
+    hdr_h = max(44, int(round(ph * 0.085)))
+    hdr_cy = y0 + pad_y + hdr_h * 0.42
+    f_hdr = load_font('cjk' if lang == 'zh' else 'bold',
+                      max(20, int(round(min(pw * 0.036, hdr_h * 0.50)))))
+    f_unit = load_font('mono_bold',
+                       max(16, int(round(min(pw * 0.026, hdr_h * 0.40)))))
+    hdr_title = '未来 7 天预报' if lang == 'zh' else '7-DAY FORECAST'
+    d.text((x0 + pad_x, hdr_cy), hdr_title, font=f_hdr,
+           fill=rgba(muted_rgb, 1.0), anchor='lm')
+    d.text((x1 - pad_x, hdr_cy), '°' + unit, font=f_unit,
+           fill=rgba(muted_rgb, 0.8), anchor='rm')
+
+    list_y0 = y0 + pad_y + hdr_h
+    d.line([(x0 + pad_x, list_y0), (x1 - pad_x, list_y0)],
+           fill=rgba(border_rgb, 0.8), width=1)
+
+    # Week global thermal min/max for proportional range bars
+    w_min = min(item['tmin'] for item in daily)
+    w_max = max(item['tmax'] for item in daily)
+    w_span = max(1.0, w_max - w_min)
+
+    rows_h = max(100, (y1 - pad_y) - list_y0)
+    row_h = rows_h / float(len(daily))
+    inner_w = pw - pad_x * 2
+
+    f_day = load_font('cjk' if lang == 'zh' else 'bold',
+                      max(20, int(round(min(row_h * 0.34, inner_w * 0.042)))))
+    f_dt = load_font('mono',
+                     max(15, int(round(min(row_h * 0.22, inner_w * 0.026)))))
+    f_tmp = load_font('mono_bold',
+                      max(20, int(round(min(row_h * 0.34, inner_w * 0.038)))))
+    f_pr = load_font('mono_bold',
+                     max(14, int(round(min(row_h * 0.22, inner_w * 0.025)))))
+
+    icon_sz = max(32, int(round(min(row_h * 0.62, inner_w * 0.075))))
+    track_rgb = blend_rgb(card_rgb, border_rgb, 0.72)
+    bar_h = max(8, int(round(row_h * 0.13)))
+
+    # Column anchors (fractions of inner_w)
+    col_day = x0 + pad_x
+    col_date = x0 + pad_x + inner_w * 0.145
+    col_icon = x0 + pad_x + inner_w * 0.315
+    col_prec = x0 + pad_x + inner_w * 0.425
+    col_tmin = x0 + pad_x + inner_w * 0.565
+    bar_x0 = x0 + pad_x + inner_w * 0.60
+    bar_w = max(60, inner_w * 0.275)
+    col_tmax = x1 - pad_x
+
+    for i, item in enumerate(daily):
+        ry0 = list_y0 + i * row_h
+        cy = ry0 + row_h * 0.5
+        if i > 0:
+            d.line([(x0 + pad_x, ry0), (x1 - pad_x, ry0)],
+                   fill=rgba(border_rgb, 0.42), width=1)
+
+        # Parse date for weekday label
+        try:
+            dt = datetime.datetime.strptime(item['date'], '%Y-%m-%d').date()
+            if i == 0:
+                day_lbl = '今天' if lang == 'zh' else 'TODAY'
+            else:
+                day_lbl = WEEK_CN[dt.weekday()] if lang == 'zh' else WEEK_EN[dt.weekday()]
+            dt_lbl = '%02d/%02d' % (dt.month, dt.day)
+        except Exception:
+            day_lbl = 'D+%d' % i
+            dt_lbl = item.get('date', '')[-5:]
+
+        # Highlight today row very subtly
+        if i == 0 and style != 'minimal':
+            d.rounded_rectangle(
+                (x0 + pad_x - 10, ry0 + 6, x1 - pad_x + 10, ry0 + row_h - 6),
+                radius=12, fill=rgba(accent, 0.08))
+
+        d.text((col_day, cy), day_lbl, font=f_day,
+               fill=rgba(accent if i == 0 else color, 1.0), anchor='lm')
+        d.text((col_date, cy), dt_lbl, font=f_dt,
+               fill=rgba(muted_rgb, 0.85), anchor='lm')
+
+        _, icon_key = WAPI.weather_meta(item.get('code', 0), 1, lang=lang)
+        ic = _weather_icon(icon_key, icon_sz)
+        layer.paste(ic, (int(round(col_icon - icon_sz * 0.5)),
+                         int(round(cy - icon_sz * 0.5))), ic)
+
+        prec = int(item.get('precip', 0))
+        if prec >= 15:
+            d.text((col_prec, cy), '%d%%' % prec, font=f_pr,
+                   fill=(96, 192, 255, 240), anchor='lm')
+
+        d.text((col_tmin, cy), _fmt_temp(item['tmin'], unit), font=f_tmp,
+               fill=rgba(muted_rgb, 0.95), anchor='rm')
+
+        p0 = (item['tmin'] - w_min) / w_span
+        p1 = (item['tmax'] - w_min) / w_span
+        _draw_temp_range_bar(d, bar_x0, cy, bar_w, bar_h, p0, p1,
+                             track_rgb, low_rgb, high_rgb)
+
+        d.text((col_tmax, cy), _fmt_temp(item['tmax'], unit), font=f_tmp,
+               fill=rgba(color, 1.0), anchor='rm')
+
+
+def _draw_weather_element(img, el, ctx):
+    now = ctx.get('now') or datetime.datetime.now()
+    w = max(320, int(round(el.get('w', 940))))
+    h = max(240, int(round(el.get('h', 1520))))
+    mode = el.get('mode', 'full')
+    style = el.get('style', 'card')
+    lang = el.get('lang', 'zh')
+    unit = el.get('unit', 'C')
+    color = hex_to_rgb(el.get('color'), (237, 244, 255))
+    accent = hex_to_rgb(el.get('accent'), (255, 176, 74))
+    muted_rgb = hex_to_rgb(el.get('muted_color'), (124, 143, 168))
+    card_rgb = hex_to_rgb(el.get('card_color'), (14, 21, 34))
+    border_rgb = hex_to_rgb(el.get('border_color'), (32, 45, 66))
+    low_rgb = hex_to_rgb(el.get('bar_low_color'), (78, 168, 255))
+    high_rgb = hex_to_rgb(el.get('bar_high_color'), (255, 176, 74))
+    rad = max(0, int(round(el.get('radius', 30) or 0)))
+    opacity = float(el.get('opacity', 1.0))
+
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - w
+    else:
+        x0 = el['x'] - w * 0.5
+    y0 = el['y']
+
+    wx = ctx.get('weather_override') or WAPI.get_weather(
+        el, now=now, blocking=bool(ctx.get('weather_blocking', False)))
+
+    # Cache by rendered weather snapshot + visual params (zero per-second redraw)
+    cur = wx.get('current') or {}
+    daily = wx.get('daily') or []
+    wx_sig = (
+        wx.get('city'), wx.get('fetched_at'), wx.get('demo'),
+        cur.get('temp'), cur.get('code'), cur.get('is_day'),
+        cur.get('humidity'), cur.get('wind'),
+        tuple((d.get('date'), d.get('code'), d.get('tmin'), d.get('tmax'),
+               d.get('precip')) for d in daily[:7]),
+    )
+    cache_key = (
+        wx_sig, w, h, mode, style, lang, unit, color, accent, muted_rgb,
+        card_rgb, border_rgb, low_rgb, high_rgb, rad
+    )
+    if cache_key in _weather_cache:
+        _weather_cache.move_to_end(cache_key)
+        layer = _weather_cache[cache_key]
+    else:
+        layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        if mode == 'current':
+            _draw_current_panel(layer, d, (1, 1, w - 2, h - 2), wx, style,
+                                lang, unit, color, accent, muted_rgb,
+                                card_rgb, border_rgb, rad)
+        elif mode == 'forecast':
+            _draw_forecast_panel(layer, d, (1, 1, w - 2, h - 2), wx, style,
+                                 lang, unit, color, accent, muted_rgb,
+                                 card_rgb, border_rgb, low_rgb, high_rgb, rad)
+        else:  # 'full'
+            gap = max(20, int(round(min(w, h) * 0.032)))
+            if w >= h * 1.15:
+                # Landscape 2-column split
+                left_w = int(round((w - gap) * 0.41))
+                _draw_current_panel(
+                    layer, d, (1, 1, left_w, h - 2), wx, style, lang, unit,
+                    color, accent, muted_rgb, card_rgb, border_rgb, rad)
+                _draw_forecast_panel(
+                    layer, d, (left_w + gap, 1, w - 2, h - 2), wx, style,
+                    lang, unit, color, accent, muted_rgb, card_rgb,
+                    border_rgb, low_rgb, high_rgb, rad)
+            else:
+                # Portrait top current + bottom 7-day forecast
+                top_h = int(round((h - gap) * 0.355))
+                _draw_current_panel(
+                    layer, d, (1, 1, w - 2, top_h), wx, style, lang, unit,
+                    color, accent, muted_rgb, card_rgb, border_rgb, rad)
+                _draw_forecast_panel(
+                    layer, d, (1, top_h + gap, w - 2, h - 2), wx, style,
+                    lang, unit, color, accent, muted_rgb, card_rgb,
+                    border_rgb, low_rgb, high_rgb, rad)
+        _cache_put(_weather_cache, cache_key, layer)
+
+    _composite_layer(img, layer, (x0, y0), glow=0.0, opacity=opacity)
+
+
 def _draw_page_indicator(img, count, active_idx):
     """Draw subtle minimalist screen-indicator dots near bottom center."""
     if count <= 1:
@@ -1913,6 +2451,18 @@ def element_box(el, orientation, ctx=None):
             x0 = el['x'] - w * 0.5
         return [float(x0), float(el['y']), w, h]
 
+    if etype == 'weather':
+        w = float(max(320, int(round(el.get('w', 940)))))
+        h = float(max(240, int(round(el.get('h', 1520)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
     if etype == 'text':
         text = resolve_tokens(el.get('value', ''), ctx)
         if not text:
@@ -1998,6 +2548,8 @@ def render(orientation, layout, ctx=None, screen_index=None):
             _draw_progress_element(img, el, ctx)
         elif etype == 'calendar':
             _draw_calendar_element(img, el, ctx)
+        elif etype == 'weather':
+            _draw_weather_element(img, el, ctx)
         elif etype == 'text':
             value = resolve_tokens(el.get('value', ''), ctx)
             _draw_text_element(img, el, value)

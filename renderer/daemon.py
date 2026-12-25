@@ -4,9 +4,12 @@ Runs on vince. Reads a layout JSON file, renders it to /dev/fb0 every
 second, and handles the hardware bits that belong to the device rather
 than to the design:
 
-  * accelerometer orientation (portrait / landscape / reversed)
+  * accelerometer orientation (background thread so I2C never blocks touch)
+  * ambient light sensor drives the backlight (background thread)
+  * touchscreen tap switches screens + temporarily boosts brightness to 70%
+    and hands back to auto-lux after 2 minutes idle
+  * idle auto-home returns to Screen 1 after 5 minutes without touch
   * power key toggles the backlight
-  * ambient light sensor drives the backlight
   * pixel shift protects the panel from burn-in
 
 The layout itself comes from the editor on the workstation, so this file
@@ -16,12 +19,14 @@ holds no styling.
 import datetime
 import glob
 import json
+import mmap
 import os
 import random
+import select
 import signal
 import struct
-import select
 import sys
+import threading
 import time
 
 from PIL import Image
@@ -31,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from renderer import layout as L
 from renderer import presets as P
 from renderer import render as R
+from renderer import weather as WAPI
 
 FB = '/dev/fb0'
 STRIDE = 4352
@@ -39,6 +45,7 @@ STATE_PATH = '/run/phoen-screen.json'
 
 SHIFT_RANGE = 28
 SHIFT_INTERVAL = float(os.environ.get('SHIFT_INTERVAL', '180'))
+ACCEL_INTERVAL = 0.8
 BRIGHT_INTERVAL = 2.0
 EMA_ALPHA = 0.35
 TOUCH_DEBOUNCE = 0.35
@@ -77,6 +84,18 @@ class Backlight:
             cur = read_int(os.path.join(self.dir, 'brightness'), self.max // 2)
             self.saved = cur if cur > 0 else max(1, self.max // 2)
 
+    def current(self):
+        if not self.dir:
+            return self.saved
+        return read_int(os.path.join(self.dir, 'brightness'), self.saved)
+
+    def set_level(self, val):
+        if not self.dir:
+            return
+        val = max(1, min(self.max, int(val)))
+        write_str(os.path.join(self.dir, 'brightness'), val)
+        self.saved = val
+
     def set_off(self):
         if not self.dir:
             return
@@ -90,6 +109,64 @@ class Backlight:
         write_str(os.path.join(self.dir, 'bl_power'), 0)
         write_str(os.path.join(self.dir, 'brightness'), self.saved)
         self.on = True
+
+
+class Framebuffer:
+    """Persistent mmap framebuffer writer with safe os.write fallback."""
+
+    def __init__(self, path=FB, size=R.PANEL_H * STRIDE):
+        self.path = path
+        self.size = size
+        self.fd = None
+        self.mm = None
+        self._open()
+
+    def _open(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDWR)
+            try:
+                self.mm = mmap.mmap(
+                    self.fd, self.size, mmap.MAP_SHARED,
+                    mmap.PROT_WRITE | mmap.PROT_READ)
+            except Exception as e:
+                log('fb mmap unavailable (%s), using write fallback' % e)
+                self.mm = None
+        except Exception as e:
+            log('fb open failed: %s' % e)
+            self.fd = None
+            self.mm = None
+
+    def write(self, raw):
+        if self.mm is not None:
+            try:
+                self.mm[:len(raw)] = raw
+                return len(raw)
+            except Exception:
+                self.close()
+                self._open()
+        if self.fd is None:
+            self._open()
+        if self.fd is None:
+            return 0
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        written = 0
+        while written < len(raw):
+            written += os.write(self.fd, raw[written:])
+        return written
+
+    def close(self):
+        if self.mm is not None:
+            try:
+                self.mm.close()
+            except Exception:
+                pass
+            self.mm = None
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+            self.fd = None
 
 
 def find_power_dev():
@@ -133,22 +210,6 @@ def find_touch_dev():
     return None
 
 
-def write_state(screen_idx, layout, rot, bl_on):
-    try:
-        screens = layout.get('screens') or []
-        name = screens[screen_idx].get('name', '') if screen_idx < len(screens) else ''
-        with open(STATE_PATH, 'w') as f:
-            json.dump({
-                'screen_index': screen_idx,
-                'screen_count': len(screens),
-                'screen_name': name,
-                'rotation': rot,
-                'backlight': bl_on,
-            }, f, ensure_ascii=False)
-    except Exception:
-        pass
-
-
 def find_accel():
     for d in sorted(glob.glob('/sys/bus/iio/devices/iio:device*')):
         try:
@@ -160,19 +221,19 @@ def find_accel():
     return None
 
 
-def read_accel(d):
+def read_accel_xy(d):
+    """Read only X and Y axes (Z is unused for portrait/landscape orientation)."""
     if not d:
         return None
     try:
         ax = int(open(os.path.join(d, 'in_accel_x_raw')).read())
         ay = int(open(os.path.join(d, 'in_accel_y_raw')).read())
-        az = int(open(os.path.join(d, 'in_accel_z_raw')).read())
-        return ax, ay, az
+        return ax, ay
     except Exception:
         return None
 
 
-def orient_from_accel(ax, ay, az):
+def orient_from_accel(ax, ay):
     """0 portrait, 1 landscape, 2 portrait reversed, 3 landscape reversed."""
     if abs(ax) > abs(ay) * 1.3 and abs(ax) > 3000:
         return 3 if ax > 0 else 1
@@ -203,6 +264,60 @@ def read_lux(path):
             return float(f.read().strip())
     except Exception:
         return None
+
+
+class SensorPoller:
+    """Poll slow I2C/IIO sensors (accel + lux) off the main event loop.
+
+    On msm8953 / vince each IIO sysfs read can take 300-650ms; keeping them
+    in a dedicated background thread guarantees the main loop stays in
+    select() and reacts to touchscreen taps in <1ms.
+    """
+
+    def __init__(self, accel_dir, lux_path):
+        self.accel_dir = accel_dir
+        self.lux_path = lux_path
+        self._lock = threading.Lock()
+        self._accel = None
+        self._accel_seq = 0
+        self._lux = None
+        self._lux_seq = 0
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        last_accel = 0.0
+        last_lux = 0.0
+        while not self._stop:
+            now = time.time()
+            if self.accel_dir and (now - last_accel) >= ACCEL_INTERVAL:
+                last_accel = now
+                vals = read_accel_xy(self.accel_dir)
+                if vals is not None:
+                    with self._lock:
+                        self._accel = vals
+                        self._accel_seq += 1
+            if self.lux_path and (now - last_lux) >= BRIGHT_INTERVAL:
+                last_lux = now
+                lux = read_lux(self.lux_path)
+                if lux is not None:
+                    with self._lock:
+                        self._lux = lux
+                        self._lux_seq += 1
+            time.sleep(0.15)
+
+    def latest_accel(self, last_seq):
+        with self._lock:
+            if self._accel_seq != last_seq:
+                return self._accel, self._accel_seq
+        return None, last_seq
+
+    def latest_lux(self, last_seq):
+        with self._lock:
+            if self._lux_seq != last_seq:
+                return self._lux, self._lux_seq
+        return None, last_seq
 
 
 def read_battery():
@@ -248,6 +363,50 @@ def layout_mtime():
         return 0
 
 
+def write_state(screen_idx, layout, rot, bl_on, boosted=False):
+    try:
+        screens = layout.get('screens') or []
+        name = screens[screen_idx].get('name', '') if screen_idx < len(screens) else ''
+        with open(STATE_PATH, 'w') as f:
+            json.dump({
+                'screen_index': screen_idx,
+                'screen_count': len(screens),
+                'screen_name': name,
+                'rotation': rot,
+                'backlight': bl_on,
+                'brightness_boost': boosted,
+            }, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def prefetch_weather(layout):
+    """Warm weather caches in background for any weather elements in layout."""
+    for scr in (layout.get('screens') or []):
+        for orient in ('portrait', 'landscape'):
+            for el in (scr.get(orient) or {}).get('elements') or []:
+                if el.get('type') == 'weather':
+                    WAPI.get_weather(el, blocking=False)
+
+
+def apply_auto_brightness(bl, bright_ema, bcfg, force=False):
+    """Compute and apply backlight level from ambient lux EMA."""
+    if not bl.on or not bl.dir or bright_ema is None:
+        return
+    if not bcfg.get('auto', True):
+        return
+    ratio = L.lux_to_ratio(bright_ema, bcfg.get('curve'))
+    if ratio is None:
+        return
+    lo = max(1, int(bl.max * float(bcfg.get('min_ratio', 0.0) or 0.0)))
+    want = max(lo, min(bl.max, int(ratio * bl.max)))
+    cur = bl.current()
+    thresh = 0 if force else max(40, int(bl.max * 0.02))
+    if abs(want - cur) >= thresh:
+        bl.set_level(want)
+        log('auto brightness: lux=%.2f -> %d' % (bright_ema, want))
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
@@ -255,7 +414,8 @@ def main():
     write_str('/sys/class/graphics/fbcon/cursor_blink', 0)
 
     bl = Backlight()
-    log('backlight dir=%s max=%s' % (bl.dir, bl.max))
+    fb = Framebuffer()
+    log('backlight dir=%s max=%s fb_mmap=%s' % (bl.dir, bl.max, fb.mm is not None))
 
     pwr_path = find_power_dev()
     pwr_fd = None
@@ -278,15 +438,18 @@ def main():
     accel_dir = find_accel()
     lux_path = find_lux_input()
     log('accel dir=%s lux=%s' % (accel_dir, lux_path))
+    sensors = SensorPoller(accel_dir, lux_path)
 
     rot = 1
     pressed = False
     touch_down = False
     last_touch_ts = 0.0
+    last_interact_ts = time.time()
+    boost_until = 0.0
     next_draw = 0.0
-    last_accel = 0.0
-    last_bright = 0.0
     last_find = 0.0
+    accel_seq = 0
+    lux_seq = 0
     cand = None
     cand_count = 0
     bright_ema = None
@@ -295,7 +458,9 @@ def main():
     layout = load_layout()
     layout_stamp = layout_mtime()
     screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
-    write_state(screen_idx, layout, rot, bl.on)
+    warmup_queue = [i for i in range(len(layout['screens'])) if i != screen_idx]
+    write_state(screen_idx, layout, rot, bl.on, boosted=False)
+    prefetch_weather(layout)
 
     while True:
         now = time.time()
@@ -304,11 +469,28 @@ def main():
             layout = load_layout()
             layout_stamp = layout_mtime()
             screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
+            warmup_queue = [i for i in range(len(layout['screens'])) if i != screen_idx]
+            last_interact_ts = now
             next_draw = 0.0
-            write_state(screen_idx, layout, rot, bl.on)
+            write_state(screen_idx, layout, rot, bl.on, boosted=(boost_until > now))
+            prefetch_weather(layout)
             log('layout reloaded (screens=%d active=%d)'
                 % (len(layout['screens']), screen_idx))
 
+        # Idle auto-home back to Screen 1 (default 5 minutes)
+        auto_home = int(layout.get('auto_home_seconds', 300) or 0)
+        if (bl.on and auto_home > 0 and screen_idx != 0
+                and len(layout['screens']) > 1
+                and (now - last_interact_ts) >= auto_home):
+            screen_idx = 0
+            last_interact_ts = now
+            next_draw = 0.0
+            write_state(screen_idx, layout, rot, bl.on, boosted=(boost_until > now))
+            log('auto-home: idle %ds -> screen 1/%d (%s)'
+                % (auto_home, len(layout['screens']),
+                   layout['screens'][0].get('name', '')))
+
+        # Burn-in pixel shift
         if now >= next_shift:
             while True:
                 ndx = random.randint(-SHIFT_RANGE, SHIFT_RANGE)
@@ -320,45 +502,45 @@ def main():
             next_draw = 0.0
             log('pixel shift -> %d,%d' % (dx, dy))
 
-        if now - last_accel >= 0.3:
-            last_accel = now
-            vals = read_accel(accel_dir)
-            if vals:
-                want = orient_from_accel(*vals)
-                if want is not None:
-                    if want == rot:
+        # Non-blocking orientation check from background sensor thread
+        vals, accel_seq = sensors.latest_accel(accel_seq)
+        if vals:
+            want = orient_from_accel(*vals)
+            if want is not None:
+                if want == rot:
+                    cand = None
+                    cand_count = 0
+                else:
+                    if want == cand:
+                        cand_count += 1
+                    else:
+                        cand = want
+                        cand_count = 1
+                    if cand_count >= 2:
+                        rot = cand
                         cand = None
                         cand_count = 0
-                    else:
-                        if want == cand:
-                            cand_count += 1
-                        else:
-                            cand = want
-                            cand_count = 1
-                        if cand_count >= 2:
-                            rot = cand
-                            cand = None
-                            cand_count = 0
-                            next_draw = 0.0
-                            log('orientation -> %d' % rot)
+                        warmup_queue = [i for i in range(len(layout['screens']))
+                                        if i != screen_idx]
+                        next_draw = 0.0
+                        log('orientation -> %d' % rot)
 
+        # Non-blocking ambient lux update + touch boost expiry handoff
         bcfg = layout.get('brightness', {})
-        if bl.on and bl.dir and now - last_bright >= BRIGHT_INTERVAL:
-            last_bright = now
-            lux = read_lux(lux_path)
-            if lux is not None:
-                bright_ema = (lux if bright_ema is None else
-                              bright_ema + (lux - bright_ema) * EMA_ALPHA)
-                ratio = L.lux_to_ratio(bright_ema, bcfg.get('curve'))
-                if ratio is not None:
-                    lo = max(1, int(bl.max * bcfg.get('min_ratio', 0.0)))
-                    want = max(lo, min(bl.max, int(ratio * bl.max)))
-                    cur = read_int(os.path.join(bl.dir, 'brightness'), want)
-                    if abs(want - cur) >= max(40, int(bl.max * 0.02)):
-                        write_str(os.path.join(bl.dir, 'brightness'), want)
-                        bl.saved = want
-                        log('auto brightness: lux=%.2f -> %d' % (bright_ema, want))
+        lux, lux_seq = sensors.latest_lux(lux_seq)
+        if lux is not None:
+            bright_ema = (lux if bright_ema is None else
+                          bright_ema + (lux - bright_ema) * EMA_ALPHA)
+            if boost_until == 0.0 or now >= boost_until:
+                apply_auto_brightness(bl, bright_ema, bcfg, force=False)
 
+        if boost_until > 0.0 and now >= boost_until:
+            boost_until = 0.0
+            write_state(screen_idx, layout, rot, bl.on, boosted=False)
+            log('brightness: touch boost expired -> auto-lux')
+            apply_auto_brightness(bl, bright_ema, bcfg, force=True)
+
+        # Render frame
         if bl.on and now >= next_draw:
             orientation = 'landscape' if rot in (1, 3) else 'portrait'
             ctx = {
@@ -367,33 +549,42 @@ def main():
                 'uptime': read_uptime(),
             }
             try:
+                t0 = time.perf_counter()
                 img = R.render(orientation, layout, ctx, screen_index=screen_idx)
-                # rotate into the panel orientation first, then apply the
-                # burn-in pixel shift (the shift is in panel coordinates)
                 img = R.to_panel(img, rot)
                 scr = layout['screens'][screen_idx % len(layout['screens'])]
                 sec_bg = R.hex_to_rgb(
                     (scr.get(orientation) or {}).get('background'),
                     (7, 9, 12))
-                shifted = Image.new('RGB', (R.PANEL_W, R.PANEL_H), sec_bg)
-                shifted.paste(img, (dx, dy))
-                raw = R.to_framebuffer_bytes(shifted, STRIDE)
+                if dx != 0 or dy != 0:
+                    shifted = Image.new('RGB', (R.PANEL_W, R.PANEL_H), sec_bg)
+                    shifted.paste(img, (dx, dy))
+                    out_img = shifted
+                else:
+                    out_img = img
+                raw = R.to_framebuffer_bytes(out_img, STRIDE)
+                nbytes = fb.write(raw)
+                dt_ms = int((time.perf_counter() - t0) * 1000)
                 if VERBOSE:
-                    log('draw: scr=%d/%d rot=%d orientation=%s shift=(%d,%d) bytes=%d'
+                    log('draw: scr=%d/%d rot=%d %s shift=(%d,%d) %dms bytes=%d'
                         % (screen_idx + 1, len(layout['screens']), rot,
-                           orientation, dx, dy, len(raw)))
-                fd = os.open(FB, os.O_RDWR)
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    written = 0
-                    while written < len(raw):
-                        written += os.write(fd, raw[written:])
-                finally:
-                    os.close(fd)
+                           orientation, dx, dy, dt_ms, nbytes))
             except Exception as e:
                 log('render failed: %s' % e)
-            next_draw = int(now) + 1
+            next_draw = int(time.time()) + 1
 
+            # Warm one non-active screen during idle headroom so first tap is instant
+            if warmup_queue and (next_draw - time.time()) > 0.45:
+                w_idx = warmup_queue.pop(0)
+                if 0 <= w_idx < len(layout['screens']):
+                    try:
+                        R.render(orientation, layout, ctx, screen_index=w_idx)
+                        log('warmed cache for screen %d/%d'
+                            % (w_idx + 1, len(layout['screens'])))
+                    except Exception:
+                        pass
+
+        # Late device discovery
         if (pwr_fd is None or touch_fd is None) and now - last_find > 2:
             last_find = now
             if pwr_fd is None:
@@ -413,15 +604,16 @@ def main():
                     except Exception:
                         touch_fd = None
 
-        timeout = 0.3
+        timeout = 0.25
         if bl.on:
-            timeout = max(0.03, min(0.3, next_draw - time.time()))
+            timeout = max(0.02, min(0.25, next_draw - time.time()))
         watch_fds = [fd for fd in (pwr_fd, touch_fd) if fd is not None]
         if watch_fds:
             try:
                 r, _, _ = select.select(watch_fds, [], [], timeout)
             except Exception:
                 r = []
+
             if pwr_fd is not None and pwr_fd in r:
                 try:
                     data = os.read(pwr_fd, 24 * 64)
@@ -433,16 +625,25 @@ def main():
                         if val == 1 and not pressed:
                             pressed = True
                             if bl.on:
+                                boost_until = 0.0
                                 bl.set_off()
-                                write_state(screen_idx, layout, rot, bl.on)
+                                write_state(screen_idx, layout, rot, bl.on, boosted=False)
                                 log('power key: screen off')
                             else:
                                 bl.set_on()
+                                wake_now = time.time()
+                                auto_home = int(layout.get('auto_home_seconds', 300) or 0)
+                                if (auto_home > 0 and screen_idx != 0
+                                        and (wake_now - last_interact_ts) >= auto_home):
+                                    screen_idx = 0
+                                    log('auto-home on wake -> screen 1')
+                                last_interact_ts = wake_now
                                 next_draw = 0.0
-                                write_state(screen_idx, layout, rot, bl.on)
+                                write_state(screen_idx, layout, rot, bl.on, boosted=False)
                                 log('power key: screen on')
                         elif val == 0:
                             pressed = False
+
             if touch_fd is not None and touch_fd in r:
                 try:
                     data = os.read(touch_fd, 24 * 128)
@@ -455,15 +656,30 @@ def main():
                     if etype == 1 and code == 330:
                         if val == 1 and not touch_down:
                             touch_down = True
-                            n_scr = len(layout.get('screens') or [])
-                            if bl.on and n_scr > 1 and (ev_now - last_touch_ts) >= TOUCH_DEBOUNCE:
-                                screen_idx = (screen_idx + 1) % n_scr
+                            if bl.on and (ev_now - last_touch_ts) >= TOUCH_DEBOUNCE:
                                 last_touch_ts = ev_now
-                                next_draw = 0.0
-                                write_state(screen_idx, layout, rot, bl.on)
-                                log('touch: screen -> %d/%d (%s)'
-                                    % (screen_idx + 1, n_scr,
-                                       layout['screens'][screen_idx].get('name', '')))
+                                last_interact_ts = ev_now
+
+                                # Temporary touch brightness boost (default 70% for 2 min)
+                                boost_ratio = float(bcfg.get('touch_boost_ratio', 0.70) or 0.0)
+                                boost_secs = int(bcfg.get('touch_boost_seconds', 120) or 0)
+                                if boost_ratio > 0 and boost_secs > 0 and bl.dir:
+                                    target = max(1, min(bl.max, int(round(bl.max * boost_ratio))))
+                                    want = max(bl.current(), target)
+                                    bl.set_level(want)
+                                    boost_until = ev_now + boost_secs
+                                    log('touch: brightness boost -> %d (%.0f%%) for %ds'
+                                        % (want, boost_ratio * 100.0, boost_secs))
+
+                                n_scr = len(layout.get('screens') or [])
+                                if n_scr > 1:
+                                    screen_idx = (screen_idx + 1) % n_scr
+                                    next_draw = 0.0
+                                    log('touch: screen -> %d/%d (%s)'
+                                        % (screen_idx + 1, n_scr,
+                                           layout['screens'][screen_idx].get('name', '')))
+                                write_state(screen_idx, layout, rot, bl.on,
+                                            boosted=(boost_until > ev_now))
                         elif val == 0:
                             touch_down = False
         else:

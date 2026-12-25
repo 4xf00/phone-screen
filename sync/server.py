@@ -34,6 +34,7 @@ sys.path.insert(0, PROJECT)
 from renderer import layout as L          # noqa: E402
 from renderer import presets as P         # noqa: E402
 from renderer import render as R          # noqa: E402
+from renderer import weather as WAPI      # noqa: E402
 
 DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
 REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
@@ -99,7 +100,8 @@ def _parse_preview_ctx(time_str=None, battery=None):
         batt = max(0, min(100, batt))
     except Exception:
         batt = 82
-    return {'now': now, 'battery': batt, 'uptime': '4d 6h'}
+    return {'now': now, 'battery': batt, 'uptime': '4d 6h',
+            'weather_blocking': True}
 
 
 def _render_preview_response(orientation, lay, ctx, with_boxes, screen_index=None):
@@ -221,6 +223,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == '/api/screen-templates':
             return self._send(200, json.dumps(P.SCREEN_TEMPLATES, ensure_ascii=False))
+
+        if parsed.path == '/api/geocode':
+            q = urllib.parse.parse_qs(parsed.query)
+            name = (q.get('q') or [''])[0]
+            lang = (q.get('lang') or ['zh'])[0]
+            res = WAPI.geocode_city(name, lang=lang)
+            return self._send(200, json.dumps(res, ensure_ascii=False))
 
         if parsed.path == '/api/preset-thumb':
             q = urllib.parse.parse_qs(parsed.query)
