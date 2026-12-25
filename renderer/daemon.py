@@ -211,6 +211,24 @@ def find_touch_dev():
     return None
 
 
+def panel_to_logical_x(px, py, rot):
+    """Map raw touchscreen panel coords (0..1079, 0..2159) to (lx, logical_w).
+
+    Exact inverse of render.to_panel / orig_panel for all four rotations:
+      ROT=0 (portrait):           panel=(lx, ly)           -> lx = px
+      ROT=1 (landscape):          panel=(W-1-ly, lx)       -> lx = py
+      ROT=2 (portrait reversed):  panel=(W-1-lx, H-1-ly)   -> lx = W-1-px
+      ROT=3 (landscape reversed): panel=(ly, H-1-lx)       -> lx = H-1-py
+    """
+    if rot == 1:
+        return py, R.PANEL_H
+    if rot == 2:
+        return (R.PANEL_W - 1) - px, R.PANEL_W
+    if rot == 3:
+        return (R.PANEL_H - 1) - py, R.PANEL_H
+    return px, R.PANEL_W
+
+
 def find_accel():
     for d in sorted(glob.glob('/sys/bus/iio/devices/iio:device*')):
         try:
@@ -451,6 +469,9 @@ def main():
     rot = 1
     pressed = False
     touch_down = False
+    touch_pending = False
+    touch_x = R.PANEL_W // 2
+    touch_y = R.PANEL_H // 2
     last_touch_ts = 0.0
     last_interact_ts = time.time()
     boost_until = 0.0
@@ -666,36 +687,48 @@ def main():
                 ev_now = time.time()
                 for i in range(0, len(data) - 23, 24):
                     _, _, etype, code, val = struct.unpack_from('<qqHHi', data, i)
-                    # BTN_TOUCH (type=1, code=330)
-                    if etype == 1 and code == 330:
+                    # Track latest touch coordinates before SYN_REPORT
+                    if etype == 3:  # EV_ABS
+                        if code in (0, 53):      # ABS_X / ABS_MT_POSITION_X
+                            touch_x = val
+                        elif code in (1, 54):    # ABS_Y / ABS_MT_POSITION_Y
+                            touch_y = val
+                    elif etype == 1 and code == 330:  # BTN_TOUCH
                         if val == 1 and not touch_down:
                             touch_down = True
-                            if bl.on and (ev_now - last_touch_ts) >= TOUCH_DEBOUNCE:
-                                last_touch_ts = ev_now
-                                last_interact_ts = ev_now
-
-                                # Temporary touch brightness boost (default 70% for 2 min)
-                                boost_ratio = float(bcfg.get('touch_boost_ratio', 0.70) or 0.0)
-                                boost_secs = int(bcfg.get('touch_boost_seconds', 120) or 0)
-                                if boost_ratio > 0 and boost_secs > 0 and bl.dir:
-                                    target = max(1, min(bl.max, int(round(bl.max * boost_ratio))))
-                                    want = max(bl.current(), target)
-                                    bl.set_level(want)
-                                    boost_until = ev_now + boost_secs
-                                    log('touch: brightness boost -> %d (%.0f%%) for %ds'
-                                        % (want, boost_ratio * 100.0, boost_secs))
-
-                                n_scr = len(layout.get('screens') or [])
-                                if n_scr > 1:
-                                    screen_idx = (screen_idx + 1) % n_scr
-                                    next_draw = 0.0
-                                    log('touch: screen -> %d/%d (%s)'
-                                        % (screen_idx + 1, n_scr,
-                                           layout['screens'][screen_idx].get('name', '')))
-                                write_state(screen_idx, layout, rot, bl.on,
-                                            boosted=(boost_until > ev_now))
+                            touch_pending = True
                         elif val == 0:
                             touch_down = False
+                    elif etype == 0 and code == 0 and touch_pending:  # SYN_REPORT
+                        touch_pending = False
+                        if bl.on and (ev_now - last_touch_ts) >= TOUCH_DEBOUNCE:
+                            last_touch_ts = ev_now
+                            last_interact_ts = ev_now
+
+                            # Temporary touch brightness boost (default 70% for 2 min)
+                            boost_ratio = float(bcfg.get('touch_boost_ratio', 0.70) or 0.0)
+                            boost_secs = int(bcfg.get('touch_boost_seconds', 120) or 0)
+                            if boost_ratio > 0 and boost_secs > 0 and bl.dir:
+                                target = max(1, min(bl.max, int(round(bl.max * boost_ratio))))
+                                want = max(bl.current(), target)
+                                bl.set_level(want)
+                                boost_until = ev_now + boost_secs
+                                log('touch: brightness boost -> %d (%.0f%%) for %ds'
+                                    % (want, boost_ratio * 100.0, boost_secs))
+
+                            n_scr = len(layout.get('screens') or [])
+                            if n_scr > 1:
+                                lx, lw = panel_to_logical_x(touch_x, touch_y, rot)
+                                step = -1 if lx < (lw * 0.5) else 1
+                                side = 'left' if step < 0 else 'right'
+                                screen_idx = (screen_idx + step) % n_scr
+                                next_draw = 0.0
+                                log('touch(%s): raw=(%d,%d) lx=%d/%d -> screen %d/%d (%s)'
+                                    % (side, touch_x, touch_y, lx, lw,
+                                       screen_idx + 1, n_scr,
+                                       layout['screens'][screen_idx].get('name', '')))
+                            write_state(screen_idx, layout, rot, bl.on,
+                                        boosted=(boost_until > ev_now))
         else:
             time.sleep(timeout)
 

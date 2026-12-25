@@ -22,6 +22,7 @@ from PIL import Image
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from renderer import daemon as D  # noqa: E402
 from renderer import render as R  # noqa: E402
 
 W, H = 1080, 2160
@@ -60,6 +61,9 @@ def main():
         for i, (lx, ly) in enumerate(pts):
             px, py = orig_panel(rot, lx, ly)
             if tuple(res[py, px][:3]) != (i + 1,) * 3:
+                bad += 1
+            inv_lx, inv_lw = D.panel_to_logical_x(px, py, rot)
+            if inv_lx != lx or inv_lw != LX:
                 bad += 1
         status = 'OK' if bad == 0 else '%d MISMATCH' % bad
         print('ROT=%d  size=%s  mapping %s' % (rot, out.size, status))

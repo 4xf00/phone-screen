@@ -538,6 +538,7 @@ function renderScreenBar() {
   dupBtn.onclick = duplicateCurrentScreen;
   addScreenMenuEl.appendChild(dupBtn);
 
+  $('#btn-tap-prev').disabled = arr.length <= 1;
   $('#btn-tap-sim').disabled = arr.length <= 1;
 }
 
@@ -2054,12 +2055,20 @@ document.addEventListener('click', (e) => {
   }
 });
 
+$('#btn-tap-prev').onclick = () => {
+  const arr = screens();
+  if (arr.length <= 1) return;
+  const prev = (state.screenIndex - 1 + arr.length) % arr.length;
+  switchScreen(prev);
+  showToast(`◀ 左半屏点按 → 第 ${prev + 1}/${arr.length} 屏：${arr[prev].name}`);
+};
+
 $('#btn-tap-sim').onclick = () => {
   const arr = screens();
   if (arr.length <= 1) return;
   const next = (state.screenIndex + 1) % arr.length;
   switchScreen(next);
-  showToast(`👆 切换到第 ${next + 1}/${arr.length} 屏：${arr[next].name}`);
+  showToast(`▶ 右半屏点按 → 第 ${next + 1}/${arr.length} 屏：${arr[next].name}`);
 };
 
 document.querySelectorAll('[data-add]').forEach((b) => {
