@@ -29,6 +29,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from renderer import layout as L
+from renderer import presets as P
 from renderer import render as R
 
 FB = '/dev/fb0'
@@ -40,6 +41,7 @@ SHIFT_RANGE = 28
 SHIFT_INTERVAL = float(os.environ.get('SHIFT_INTERVAL', '180'))
 BRIGHT_INTERVAL = 2.0
 EMA_ALPHA = 0.35
+TOUCH_DEBOUNCE = 0.35
 VERBOSE = os.environ.get('PHOEN_VERBOSE', '1') not in ('0', 'no', 'false')
 
 
@@ -100,6 +102,51 @@ def find_power_dev():
         if 'pm8941_pwrkey' in name:
             return '/dev/input/' + os.path.basename(p)
     return None
+
+
+def _has_cap_bit(path, bit):
+    try:
+        words = [int(w, 16) for w in open(path).read().strip().split()]
+    except Exception:
+        return False
+    word_idx = bit // 64
+    bit_off = bit % 64
+    if word_idx >= len(words):
+        return False
+    return bool(words[len(words) - 1 - word_idx] & (1 << bit_off))
+
+
+def find_touch_dev():
+    """Find the touchscreen evdev node via BTN_TOUCH / ABS_MT_POSITION_X."""
+    for p in sorted(glob.glob('/sys/class/input/event*')):
+        key_cap = os.path.join(p, 'device/capabilities/key')
+        abs_cap = os.path.join(p, 'device/capabilities/abs')
+        if _has_cap_bit(key_cap, 330) or _has_cap_bit(abs_cap, 53):
+            return '/dev/input/' + os.path.basename(p)
+    for p in sorted(glob.glob('/sys/class/input/event*')):
+        try:
+            name = open(os.path.join(p, 'device/name')).read().strip().lower()
+        except Exception:
+            continue
+        if any(k in name for k in ('touch', 'synaptics', 'goodix', 'focaltech', 'ft5')):
+            return '/dev/input/' + os.path.basename(p)
+    return None
+
+
+def write_state(screen_idx, layout, rot, bl_on):
+    try:
+        screens = layout.get('screens') or []
+        name = screens[screen_idx].get('name', '') if screen_idx < len(screens) else ''
+        with open(STATE_PATH, 'w') as f:
+            json.dump({
+                'screen_index': screen_idx,
+                'screen_count': len(screens),
+                'screen_name': name,
+                'rotation': rot,
+                'backlight': bl_on,
+            }, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def find_accel():
@@ -169,13 +216,29 @@ def read_battery():
     return None
 
 
+def read_uptime():
+    try:
+        with open('/proc/uptime') as f:
+            secs = int(float(f.read().split()[0]))
+        days, rem = divmod(secs, 86400)
+        hrs, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return '%dd %dh' % (days, hrs)
+        if hrs > 0:
+            return '%dh %dm' % (hrs, mins)
+        return '%dm' % mins
+    except Exception:
+        return ''
+
+
 def load_layout():
     try:
         with open(LAYOUT_PATH) as f:
             return L.normalize(json.load(f))
     except Exception as e:
         log('layout load failed (%s), using builtin default' % e)
-        return L.normalize({})
+        return P.default_layout()
 
 
 def layout_mtime():
@@ -203,12 +266,23 @@ def main():
             log('open power dev failed: %s' % e)
     log('power device=%s' % pwr_path)
 
+    touch_path = find_touch_dev()
+    touch_fd = None
+    if touch_path:
+        try:
+            touch_fd = os.open(touch_path, os.O_RDONLY | os.O_NONBLOCK)
+        except Exception as e:
+            log('open touch dev failed: %s' % e)
+    log('touch device=%s' % touch_path)
+
     accel_dir = find_accel()
     lux_path = find_lux_input()
     log('accel dir=%s lux=%s' % (accel_dir, lux_path))
 
     rot = 1
     pressed = False
+    touch_down = False
+    last_touch_ts = 0.0
     next_draw = 0.0
     last_accel = 0.0
     last_bright = 0.0
@@ -220,6 +294,8 @@ def main():
     next_shift = time.time() + SHIFT_INTERVAL
     layout = load_layout()
     layout_stamp = layout_mtime()
+    screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
+    write_state(screen_idx, layout, rot, bl.on)
 
     while True:
         now = time.time()
@@ -227,8 +303,11 @@ def main():
         if layout_mtime() != layout_stamp:
             layout = load_layout()
             layout_stamp = layout_mtime()
+            screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
             next_draw = 0.0
-            log('layout reloaded')
+            write_state(screen_idx, layout, rot, bl.on)
+            log('layout reloaded (screens=%d active=%d)'
+                % (len(layout['screens']), screen_idx))
 
         if now >= next_shift:
             while True:
@@ -282,20 +361,27 @@ def main():
 
         if bl.on and now >= next_draw:
             orientation = 'landscape' if rot in (1, 3) else 'portrait'
-            ctx = {'now': datetime.datetime.now(), 'battery': read_battery()}
+            ctx = {
+                'now': datetime.datetime.now(),
+                'battery': read_battery(),
+                'uptime': read_uptime(),
+            }
             try:
-                img = R.render(orientation, layout, ctx)
+                img = R.render(orientation, layout, ctx, screen_index=screen_idx)
                 # rotate into the panel orientation first, then apply the
                 # burn-in pixel shift (the shift is in panel coordinates)
                 img = R.to_panel(img, rot)
-                shifted = Image.new('RGB', (R.PANEL_W, R.PANEL_H), (7, 9, 12))
+                scr = layout['screens'][screen_idx % len(layout['screens'])]
+                sec_bg = R.hex_to_rgb(
+                    (scr.get(orientation) or {}).get('background'),
+                    (7, 9, 12))
+                shifted = Image.new('RGB', (R.PANEL_W, R.PANEL_H), sec_bg)
                 shifted.paste(img, (dx, dy))
                 raw = R.to_framebuffer_bytes(shifted, STRIDE)
                 if VERBOSE:
-                    log('draw: rot=%d orientation=%s logical=%s panel=%s '
-                        'shift=(%d,%d) bytes=%d'
-                        % (rot, orientation, img.size, shifted.size, dx, dy,
-                           len(raw)))
+                    log('draw: scr=%d/%d rot=%d orientation=%s shift=(%d,%d) bytes=%d'
+                        % (screen_idx + 1, len(layout['screens']), rot,
+                           orientation, dx, dy, len(raw)))
                 fd = os.open(FB, os.O_RDWR)
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -308,25 +394,35 @@ def main():
                 log('render failed: %s' % e)
             next_draw = int(now) + 1
 
-        if pwr_fd is None and now - last_find > 2:
+        if (pwr_fd is None or touch_fd is None) and now - last_find > 2:
             last_find = now
-            pwr_path = find_power_dev()
-            if pwr_path:
-                try:
-                    pwr_fd = os.open(pwr_path, os.O_RDONLY | os.O_NONBLOCK)
-                    log('power device late=%s' % pwr_path)
-                except Exception:
-                    pwr_fd = None
+            if pwr_fd is None:
+                pwr_path = find_power_dev()
+                if pwr_path:
+                    try:
+                        pwr_fd = os.open(pwr_path, os.O_RDONLY | os.O_NONBLOCK)
+                        log('power device late=%s' % pwr_path)
+                    except Exception:
+                        pwr_fd = None
+            if touch_fd is None:
+                touch_path = find_touch_dev()
+                if touch_path:
+                    try:
+                        touch_fd = os.open(touch_path, os.O_RDONLY | os.O_NONBLOCK)
+                        log('touch device late=%s' % touch_path)
+                    except Exception:
+                        touch_fd = None
 
         timeout = 0.3
         if bl.on:
             timeout = max(0.03, min(0.3, next_draw - time.time()))
-        if pwr_fd is not None:
+        watch_fds = [fd for fd in (pwr_fd, touch_fd) if fd is not None]
+        if watch_fds:
             try:
-                r, _, _ = select.select([pwr_fd], [], [], timeout)
+                r, _, _ = select.select(watch_fds, [], [], timeout)
             except Exception:
                 r = []
-            if r:
+            if pwr_fd is not None and pwr_fd in r:
                 try:
                     data = os.read(pwr_fd, 24 * 64)
                 except BlockingIOError:
@@ -338,13 +434,38 @@ def main():
                             pressed = True
                             if bl.on:
                                 bl.set_off()
+                                write_state(screen_idx, layout, rot, bl.on)
                                 log('power key: screen off')
                             else:
                                 bl.set_on()
                                 next_draw = 0.0
+                                write_state(screen_idx, layout, rot, bl.on)
                                 log('power key: screen on')
                         elif val == 0:
                             pressed = False
+            if touch_fd is not None and touch_fd in r:
+                try:
+                    data = os.read(touch_fd, 24 * 128)
+                except BlockingIOError:
+                    data = b''
+                ev_now = time.time()
+                for i in range(0, len(data) - 23, 24):
+                    _, _, etype, code, val = struct.unpack_from('<qqHHi', data, i)
+                    # BTN_TOUCH (type=1, code=330)
+                    if etype == 1 and code == 330:
+                        if val == 1 and not touch_down:
+                            touch_down = True
+                            n_scr = len(layout.get('screens') or [])
+                            if bl.on and n_scr > 1 and (ev_now - last_touch_ts) >= TOUCH_DEBOUNCE:
+                                screen_idx = (screen_idx + 1) % n_scr
+                                last_touch_ts = ev_now
+                                next_draw = 0.0
+                                write_state(screen_idx, layout, rot, bl.on)
+                                log('touch: screen -> %d/%d (%s)'
+                                    % (screen_idx + 1, n_scr,
+                                       layout['screens'][screen_idx].get('name', '')))
+                        elif val == 0:
+                            touch_down = False
         else:
             time.sleep(timeout)
 

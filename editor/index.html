@@ -3,52 +3,165 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>phoen-screen · vince 屏幕设计</title>
+<title>phoen-screen · 时钟设计工作台</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>phoen-screen</h1>
-  <div class="seg" id="orient-switch">
-    <button data-orient="portrait" class="active">竖屏</button>
-    <button data-orient="landscape">横屏</button>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <circle cx="12" cy="12" r="9"></circle>
+      <polyline points="12 7 12 12 15.5 14"></polyline>
+    </svg>
+    <div>
+      <h1>phoen-screen</h1>
+      <span class="sub">vince 屏幕设计</span>
+    </div>
   </div>
+
+  <div class="seg" id="orient-switch">
+    <button data-orient="portrait" class="active" title="竖屏 1080×2160">
+      <span class="ico-rect portrait"></span>竖屏
+    </button>
+    <button data-orient="landscape" title="横屏 2160×1080">
+      <span class="ico-rect landscape"></span>横屏
+    </button>
+  </div>
+
+  <div class="toolbar-group">
+    <button id="btn-undo" class="icon-btn" title="撤销 (Ctrl+Z)" disabled>↶</button>
+    <button id="btn-redo" class="icon-btn" title="重做 (Ctrl+Shift+Z)" disabled>↷</button>
+  </div>
+
+  <div class="sim-bar" title="预览时间与电量模拟">
+    <button id="btn-tick" class="sim-play" title="切换实时走秒 (Space)">▶ 实时</button>
+    <input id="sim-time" type="text" value="18:08:42" maxlength="8" aria-label="模拟时间" title="输入模拟时间 HH:MM:SS">
+    <div class="sim-quick">
+      <button data-time="00:00:00">00:00</button>
+      <button data-time="11:11:30">11:11</button>
+      <button data-time="18:08:42">18:08</button>
+      <button data-time="23:59:55">23:59</button>
+    </div>
+    <label class="sim-batt" title="模拟电量">
+      <span>⚡</span>
+      <input id="sim-batt" type="range" min="5" max="100" value="82">
+      <span id="sim-batt-val">82%</span>
+    </label>
+  </div>
+
+  <div class="toolbar-group view-toggles">
+    <button id="btn-bezel" class="toggle-btn active" title="显示手机硬件边框">机身框</button>
+    <button id="btn-guides" class="toggle-btn active" title="显示选中元素参考框">参考框</button>
+    <button id="btn-safe" class="toggle-btn" title="显示防烧屏安全区 (±28px)">安全区</button>
+  </div>
+
   <div class="spacer"></div>
-  <span class="status" id="status">—</span>
-  <button id="btn-preview-refresh" class="ghost" title="刷新预览">刷新</button>
-  <button id="btn-sync" class="primary">同步到 vince</button>
+
+  <div class="status-wrap">
+    <span class="render-ms" id="render-ms">—</span>
+    <span class="status" id="status" title="设备状态"><i class="dot"></i><span class="txt">检测中</span></span>
+  </div>
+  <button id="btn-save" class="ghost" title="保存到本地 layouts/current.json (Ctrl+S)">保存</button>
+  <button id="btn-sync" class="primary" title="保存并推送到 vince 设备">同步到 vince</button>
 </header>
 
-<main>
+<main class="workspace">
+  <!-- LEFT SIDEBAR -->
   <aside class="panel left">
-    <h2>元素</h2>
-    <div class="add-row">
-      <button data-add="digits">+ 七段数字</button>
-      <button data-add="text">+ 文本</button>
-      <button data-add="rect">+ 矩形</button>
+    <nav class="tabs" id="left-tabs">
+      <button data-tab="presets" class="active">主题预设</button>
+      <button data-tab="layers">图层元素</button>
+      <button data-tab="canvas">画布亮度</button>
+    </nav>
+
+    <!-- Tab: Presets -->
+    <div class="tab-pane active" data-pane="presets">
+      <div class="pane-head">
+        <span class="pane-title">日历与多屏模板</span>
+      </div>
+      <div id="template-grid" class="preset-grid" style="margin-bottom:14px"></div>
+      <div class="pane-head">
+        <span class="pane-title">表盘主题（应用到当前屏）</span>
+        <label class="mini-check" title="仅替换当前方向的布局，保留另一方向">
+          <input type="checkbox" id="preset-orient-only">
+          <span>仅当前方向</span>
+        </label>
+      </div>
+      <div id="preset-grid" class="preset-grid"></div>
     </div>
-    <ul id="element-list"></ul>
-    <h2>提示</h2>
-    <p class="hint">
-      可用变量：<code>{HH}</code> <code>{MM}</code> <code>{SS}</code>
-      <code>{DATE}</code> <code>{TIME}</code> <code>{WEEK}</code>
-      <code>{BATT}</code> <code>{BATT_ICON}</code>
-    </p>
-    <p class="hint">在预览图上拖动元素即可调整位置。</p>
+
+    <!-- Tab: Layers -->
+    <div class="tab-pane" data-pane="layers">
+      <div class="pane-head">
+        <span class="pane-title">添加组件</span>
+      </div>
+      <div class="add-grid">
+        <button data-add="digits"><span class="dot-tag digits"></span>数字时钟</button>
+        <button data-add="analog"><span class="dot-tag analog"></span>模拟表盘</button>
+        <button data-add="calendar"><span class="dot-tag calendar"></span>月历组件</button>
+        <button data-add="progress"><span class="dot-tag progress"></span>进度条/环</button>
+        <button data-add="text"><span class="dot-tag text"></span>文本标签</button>
+        <button data-add="rect"><span class="dot-tag rect"></span>矩形/线</button>
+      </div>
+      <div class="pane-head" style="margin-top:14px">
+        <span class="pane-title">图层列表</span>
+        <span class="pane-count" id="layer-count">0</span>
+      </div>
+      <ul id="element-list"></ul>
+    </div>
+
+    <!-- Tab: Canvas & Brightness -->
+    <div class="tab-pane" data-pane="canvas">
+      <div id="canvas-props"></div>
+    </div>
   </aside>
 
-  <section class="stage">
-    <div id="stage-wrap">
-      <img id="preview" alt="预览">
-      <div id="overlay"></div>
+  <!-- CENTER STAGE -->
+  <section class="stage" id="stage">
+    <div class="screen-bar" id="screen-bar">
+      <div class="screen-tabs" id="screen-tabs"></div>
+      <div class="screen-bar-acts">
+        <div class="add-screen-wrap">
+          <button id="btn-add-screen" class="add-screen-btn" title="添加二屏 / 三屏">+ 添加屏幕</button>
+          <div id="add-screen-menu" class="add-screen-menu hidden"></div>
+        </div>
+        <button id="btn-tap-sim" class="tap-sim-btn" title="模拟点击手机触摸屏切换下一屏">👆 模拟点按换屏</button>
+      </div>
+    </div>
+
+    <div class="phone-bezel portrait" id="phone-bezel">
+      <div class="bezel-speaker"></div>
+      <div id="stage-wrap">
+        <img id="preview" alt="时钟实时预览" draggable="false">
+        <div id="overlay"></div>
+        <div id="snap-guides"></div>
+        <div id="drag-hud" class="drag-hud hidden"></div>
+      </div>
+    </div>
+
+    <div id="quick-bar" class="quick-bar hidden">
+      <button data-act="center-x" title="水平居中">↔ 水平居中</button>
+      <button data-act="center-y" title="垂直居中">↕ 垂直居中</button>
+      <span class="sep"></span>
+      <button data-act="up" title="上移一层">↑</button>
+      <button data-act="down" title="下移一层">↓</button>
+      <button data-act="dup" title="复制元素 (Ctrl+D)">复制</button>
+      <button data-act="del" class="danger" title="删除元素 (Delete)">删除</button>
     </div>
   </section>
 
+  <!-- RIGHT INSPECTOR -->
   <aside class="panel right">
-    <h2>属性</h2>
+    <div class="inspector-head">
+      <h2 id="inspector-title">属性检查器</h2>
+      <span id="inspector-badge" class="badge hidden"></span>
+    </div>
     <div id="props"></div>
   </aside>
 </main>
+
+<div id="toast" class="toast hidden"></div>
+<input type="file" id="import-file" accept=".json" hidden>
 
 <script src="app.js"></script>
 </body>

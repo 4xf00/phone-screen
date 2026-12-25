@@ -3,36 +3,35 @@
 A layout is plain JSON so it can be edited in the browser, stored on the
 device and rendered identically by both sides.
 
-    {
-      "portrait": {
-        "background": "#07090c",
-        "elements": [
-          {"id": "clock", "type": "digits", "value": "{HH}:{MM}",
-           "x": 540, "y": 700, "height": 760, "color": "#e8f0ff",
-           "accent": "#ffb04a", "align": "center", "weight": 700},
-          {"id": "foot", "type": "text", "value": "{SS}  {DATE}  {BATT}",
-           "x": 540, "y": 1845, "size": 48, "color": "#a8b8ce",
-           "align": "center", "font": "sans"}
-        ]
-      },
-      "landscape": { "background": "#07090c", "elements": [] },
-      "brightness": {"auto": true, "min_ratio": 0.0, "curve": [...]}
-    }
-
-Geometry is always expressed in the logical space of the orientation it
-belongs to: portrait is 1080x2160, landscape is 2160x1080. The framebuffer
-itself is always the portrait 1080x2160 panel; landscape content is rotated
-into it when the phone is held sideways.
+Layouts support multiple screens (1屏 / 2屏 / 3屏 ...), switched by tapping
+the device touchscreen. Each screen has its own portrait (1080x2160) and
+landscape (2160x1080) sections. Legacy single-screen layouts with top-level
+``portrait`` / ``landscape`` keys are transparently normalized into a
+one-element ``screens`` list.
 """
 
 BG_DEFAULT = '#07090c'
+BG_END_DEFAULT = '#0e1522'
 
 PORTRAIT = (1080, 2160)
 LANDSCAPE = (2160, 1080)
 
 # Placeholders resolved at render time.
-TOKENS = ('{HH}', '{MM}', '{SS}', '{DATE}', '{TIME}', '{WEEK}', '{BATT}',
-          '{BATT_ICON}', '{UPTIME}')
+TOKENS = (
+    '{HH}', '{MM}', '{SS}', '{H12}', '{AMPM}',
+    '{DATE}', '{DATE_CN}', '{YEAR}', '{MONTH}', '{MONTH_EN}', '{DAY}',
+    '{TIME}', '{WEEK}', '{WEEK_EN}', '{WEEK_NUM}',
+    '{BATT}', '{BATT_NUM}', '{BATT_ICON}', '{UPTIME}',
+)
+
+DIGIT_STYLES = ('bevel', 'rounded', 'flip', 'matrix', 'minimal', 'outline')
+COLON_STYLES = ('dots', 'bars', 'diamonds', 'none')
+ANALOG_STYLES = ('swiss', 'braun', 'chronograph', 'minimal')
+PROGRESS_SHAPES = ('bar', 'ring', 'dots')
+PROGRESS_SOURCES = ('seconds', 'minutes', 'day', 'battery')
+CALENDAR_STYLES = ('card', 'minimal', 'editorial')
+CALENDAR_HIGHLIGHTS = ('circle', 'pill', 'ring')
+BG_STYLES = ('solid', 'linear', 'radial', 'vignette')
 
 # font hint -> ordered list of file names to try inside the font directory
 FONT_CANDIDATES = {
@@ -40,11 +39,19 @@ FONT_CANDIDATES = {
     'bold': ['DejaVuSans-Bold.ttf', 'DejaVuSans.ttf', 'wqy-microhei.ttc'],
     'mono': ['DejaVuSansMono.ttf', 'DejaVuSansMono-Bold.ttf',
              'DejaVuSans.ttf', 'wqy-microhei.ttc'],
+    'mono_bold': ['DejaVuSansMono-Bold.ttf', 'DejaVuSansMono.ttf',
+                  'DejaVuSans-Bold.ttf', 'wqy-microhei.ttc'],
     'cjk': ['wqy-microhei.ttc', 'DejaVuSans.ttf'],
 }
 
-DEFAULT_CURVE = [[0.0, 0.0], [1.0, 0.10], [3.0, 0.25], [6.0, 0.45],
-                 [10.0, 0.70], [18.0, 1.0]]
+DEFAULT_CURVE = [
+    [0.0, 0.0],
+    [1.0, 0.10],
+    [3.0, 0.25],
+    [6.0, 0.45],
+    [10.0, 0.70],
+    [18.0, 1.0],
+]
 
 
 def canvas_size(orientation):
@@ -62,35 +69,164 @@ def _norm_element(el, index):
     el.setdefault('align', 'center')
     el.setdefault('font', 'sans')
     el.setdefault('opacity', 1.0)
-    if el['type'] == 'digits':
-        el.setdefault('height', 700)
+    el.setdefault('visible', True)
+
+    etype = el['type']
+    if etype == 'digits':
+        el.setdefault('style', 'bevel')
+        if el['style'] not in DIGIT_STYLES:
+            el['style'] = 'bevel'
+        el.setdefault('height', 460)
         el.setdefault('accent', '#ffb04a')
         el.setdefault('weight', 700)
-    elif el['type'] == 'text':
+        el.setdefault('colon_style', 'dots')
+        if el['colon_style'] not in COLON_STYLES:
+            el['colon_style'] = 'dots'
+        el.setdefault('colon_blink', False)
+        el.setdefault('ghost', True)
+        el.setdefault('ghost_color', '')
+        el.setdefault('ghost_opacity', 0.09)
+        el.setdefault('glow', 0.0)
+        el.setdefault('slant', 0.0)
+        el.setdefault('gap_ratio', 0.11)
+        el.setdefault('card_color', '#151b26')
+        el.setdefault('border_color', '#273244')
+        el.setdefault('radius', 0.12)
+    elif etype == 'analog':
+        el.setdefault('style', 'swiss')
+        if el['style'] not in ANALOG_STYLES:
+            el['style'] = 'swiss'
+        el.setdefault('radius', 340)
+        el.setdefault('accent', '#e63946')
+        el.setdefault('face_color', '#10151e')
+        el.setdefault('border_color', '#2c3749')
+        el.setdefault('tick_color', '')
+        el.setdefault('show_seconds', True)
+        el.setdefault('show_numbers', False)
+        el.setdefault('smooth_sweep', True)
+        el.setdefault('glow', 0.0)
+    elif etype == 'progress':
+        el.setdefault('shape', 'bar')
+        if el['shape'] not in PROGRESS_SHAPES:
+            el['shape'] = 'bar'
+        el.setdefault('source', 'seconds')
+        if el['source'] not in PROGRESS_SOURCES:
+            el['source'] = 'seconds'
+        el.setdefault('w', 640)
+        el.setdefault('h', 8)
+        el.setdefault('radius', 180)
+        el.setdefault('thickness', 12)
+        el.setdefault('segments', 60)
+        el.setdefault('track_color', '#1c2432')
+        el.setdefault('glow', 0.0)
+    elif etype == 'calendar':
+        el.setdefault('style', 'card')
+        if el['style'] not in CALENDAR_STYLES:
+            el['style'] = 'card'
+        el.setdefault('w', 920)
+        el.setdefault('h', 960)
+        el.setdefault('lang', 'zh')
+        el.setdefault('week_start', 'mon')
+        el.setdefault('accent', '#ffb04a')
+        el.setdefault('today_text_color', '#07090d')
+        el.setdefault('weekend_color', '#ff8c6b')
+        el.setdefault('muted_color', '#60708a')
+        el.setdefault('card_color', '#10151f')
+        el.setdefault('border_color', '#222d40')
+        el.setdefault('highlight_style', 'circle')
+        if el['highlight_style'] not in CALENDAR_HIGHLIGHTS:
+            el['highlight_style'] = 'circle'
+        el.setdefault('show_header', True)
+        el.setdefault('show_other_months', True)
+        el.setdefault('show_grid', False)
+        el.setdefault('radius', 28)
+    elif etype == 'text':
         el.setdefault('size', 48)
-    elif el['type'] == 'rect':
+        el.setdefault('letter_spacing', 0)
+        el.setdefault('uppercase', False)
+        el.setdefault('bg_color', '')
+        el.setdefault('border_color', '')
+        el.setdefault('pad_x', 26)
+        el.setdefault('pad_y', 12)
+        el.setdefault('radius', 999)
+    elif etype == 'rect':
         el.setdefault('w', 800)
         el.setdefault('h', 4)
+        el.setdefault('radius', 0)
+        el.setdefault('border_color', '')
+        el.setdefault('border_width', 0)
     return el
 
 
+def _norm_section(sec, fallback_bg=BG_DEFAULT):
+    sec = dict(sec or {})
+    sec.setdefault('background', fallback_bg)
+    sec.setdefault('background_style', 'solid')
+    if sec['background_style'] not in BG_STYLES:
+        sec['background_style'] = 'solid'
+    sec.setdefault('background_end', BG_END_DEFAULT)
+    sec.setdefault('elements', [])
+    sec['elements'] = [_norm_element(el, i)
+                       for i, el in enumerate(sec['elements'])]
+    return sec
+
+
+def _norm_screen(scr, index, fallback_bg=BG_DEFAULT):
+    scr = dict(scr or {})
+    scr.setdefault('id', 'screen%d' % (index + 1))
+    scr.setdefault('name', '主时钟' if index == 0 else ('第 %d 屏' % (index + 1)))
+    bg = scr.get('background', fallback_bg)
+    scr['portrait'] = _norm_section(scr.get('portrait'), bg)
+    scr['landscape'] = _norm_section(scr.get('landscape'), bg)
+    return scr
+
+
 def normalize(layout):
-    """Fill in defaults so downstream code can assume every key exists."""
-    out = dict(layout or {})
-    for orient in ('portrait', 'landscape'):
-        sec = dict(out.get(orient) or {})
-        sec.setdefault('background', out.get('background', BG_DEFAULT))
-        sec.setdefault('elements', [])
-        sec['elements'] = [_norm_element(el, i)
-                           for i, el in enumerate(sec['elements'])]
-        out[orient] = sec
-    out.setdefault('brightness', {})
-    b = dict(out['brightness'])
+    """Fill in defaults and normalize into the canonical multi-screen schema."""
+    raw = dict(layout or {})
+    fallback_bg = raw.get('background', BG_DEFAULT)
+
+    raw_screens = raw.get('screens')
+    if isinstance(raw_screens, list) and len(raw_screens) > 0:
+        screens = [_norm_screen(s, i, fallback_bg)
+                   for i, s in enumerate(raw_screens)]
+    else:
+        # Backward compatibility: wrap legacy top-level portrait/landscape
+        screens = [_norm_screen({
+            'id': 'clock',
+            'name': '主时钟',
+            'portrait': raw.get('portrait'),
+            'landscape': raw.get('landscape'),
+        }, 0, fallback_bg)]
+
+    active = raw.get('active_screen', 0)
+    try:
+        active = int(active)
+    except Exception:
+        active = 0
+    active = max(0, min(len(screens) - 1, active))
+
+    b = dict(raw.get('brightness') or {})
     b.setdefault('auto', True)
     b.setdefault('min_ratio', 0.0)
     b.setdefault('curve', DEFAULT_CURVE)
-    out['brightness'] = b
+
+    out = {
+        'screens': screens,
+        'active_screen': active,
+        'page_indicator': bool(raw.get('page_indicator', True)),
+        'brightness': b,
+    }
     return out
+
+
+def get_screen(layout, screen_index=None):
+    """Return (normalized_layout, screen_dict, resolved_index)."""
+    lay = normalize(layout)
+    screens = lay['screens']
+    idx = lay['active_screen'] if screen_index is None else int(screen_index)
+    idx = idx % len(screens)
+    return lay, screens[idx], idx
 
 
 def lux_to_ratio(lux, curve):

@@ -9,10 +9,13 @@ One implementation is what makes the preview trustworthy: what you see in
 the browser is produced by the same code that paints /dev/fb0.
 """
 
+import calendar as _pycal
+from collections import OrderedDict
 import datetime
+import math
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from . import layout as L
 
@@ -22,16 +25,140 @@ FONT_DIR = os.environ.get(
                  'assets', 'fonts'))
 
 _font_cache = {}
+_bg_cache = OrderedDict()
+_dial_cache = OrderedDict()
+_digits_cache = OrderedDict()
+_cal_cache = OrderedDict()
+_CACHE_MAX = 16
 
-# 7-segment bitmaps, matching the face of the original vince-clock.
+# 7-segment bitmaps
 SEG_ON = {
     '0': 'abcdef', '1': 'bc', '2': 'abged', '3': 'abgcd',
     '4': 'fgbc', '5': 'afgcd', '6': 'afgecd', '7': 'abc',
-    '8': 'abcdefg', '9': 'abcdfg',
+    '8': 'abcdefg', '9': 'abcdfg', '-': 'g',
 }
+ALL_SEGS = 'abcdefg'
+
+# 5x7 dot-matrix glyphs (5 columns x 7 rows)
+MATRIX_GLYPHS = {
+    '0': [
+        '01110',
+        '10001',
+        '10011',
+        '10101',
+        '11001',
+        '10001',
+        '01110',
+    ],
+    '1': [
+        '00100',
+        '01100',
+        '00100',
+        '00100',
+        '00100',
+        '00100',
+        '01110',
+    ],
+    '2': [
+        '01110',
+        '10001',
+        '00001',
+        '00110',
+        '01000',
+        '10000',
+        '11111',
+    ],
+    '3': [
+        '01110',
+        '10001',
+        '00001',
+        '00110',
+        '00001',
+        '10001',
+        '01110',
+    ],
+    '4': [
+        '00010',
+        '00110',
+        '01010',
+        '10010',
+        '11111',
+        '00010',
+        '00010',
+    ],
+    '5': [
+        '11111',
+        '10000',
+        '11110',
+        '00001',
+        '00001',
+        '10001',
+        '01110',
+    ],
+    '6': [
+        '01110',
+        '10000',
+        '11110',
+        '10001',
+        '10001',
+        '10001',
+        '01110',
+    ],
+    '7': [
+        '11111',
+        '00001',
+        '00010',
+        '00100',
+        '01000',
+        '01000',
+        '01000',
+    ],
+    '8': [
+        '01110',
+        '10001',
+        '10001',
+        '01110',
+        '10001',
+        '10001',
+        '01110',
+    ],
+    '9': [
+        '01110',
+        '10001',
+        '10001',
+        '01111',
+        '00001',
+        '00001',
+        '01110',
+    ],
+    '-': [
+        '00000',
+        '00000',
+        '00000',
+        '11111',
+        '00000',
+        '00000',
+        '00000',
+    ],
+}
+
+WEEK_CN = ('周一', '周二', '周三', '周四', '周五', '周六', '周日')
+WEEK_SHORT_CN = ('一', '二', '三', '四', '五', '六', '日')
+WEEK_EN = ('MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN')
+MONTH_EN = ('', 'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+            'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC')
+MONTH_FULL_EN = ('', 'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE',
+                 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER')
 
 # Panel is always the native portrait 1080x2160 framebuffer.
 PANEL_W, PANEL_H = 1080, 2160
+
+
+def _cache_put(cache, key, val):
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > _CACHE_MAX:
+        cache.popitem(last=False)
 
 
 def font_path(name):
@@ -53,6 +180,7 @@ def font_path(name):
 
 
 def load_font(name, size):
+    size = max(6, int(round(size)))
     key = (name, size)
     if key not in _font_cache:
         _font_cache[key] = ImageFont.truetype(font_path(name), size)
@@ -73,24 +201,51 @@ def hex_to_rgb(value, default=(232, 240, 255)):
         return default
 
 
+def blend_rgb(c1, c2, t):
+    t = max(0.0, min(1.0, float(t)))
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * t)),
+        int(round(c1[1] + (c2[1] - c1[1]) * t)),
+        int(round(c1[2] + (c2[2] - c1[2]) * t)),
+    )
+
+
+def rgba(rgb, alpha=1.0):
+    a = max(0, min(255, int(round(alpha * 255))))
+    return (rgb[0], rgb[1], rgb[2], a)
+
+
 def resolve_tokens(value, ctx):
     """Replace {TOKEN} placeholders with live values."""
     if not isinstance(value, str):
         return ''
     now = ctx.get('now') or datetime.datetime.now()
     batt = ctx.get('battery')
+    h12 = now.hour % 12 or 12
+    ampm = 'AM' if now.hour < 12 else 'PM'
     out = value
     out = out.replace('{HH}', now.strftime('%H'))
     out = out.replace('{MM}', now.strftime('%M'))
     out = out.replace('{SS}', now.strftime('%S'))
+    out = out.replace('{H12}', '%02d' % h12)
+    out = out.replace('{AMPM}', ampm)
     out = out.replace('{DATE}', now.strftime('%Y-%m-%d'))
+    out = out.replace('{DATE_CN}', '%d月%d日' % (now.month, now.day))
+    out = out.replace('{YEAR}', now.strftime('%Y'))
+    out = out.replace('{MONTH}', '%d' % now.month)
+    out = out.replace('{MONTH_EN}', MONTH_EN[now.month])
+    out = out.replace('{DAY}', '%02d' % now.day)
     out = out.replace('{TIME}', now.strftime('%H:%M'))
-    out = out.replace('{WEEK}', '周' + '一二三四五六日'[now.weekday()])
+    out = out.replace('{WEEK}', WEEK_CN[now.weekday()])
+    out = out.replace('{WEEK_EN}', WEEK_EN[now.weekday()])
+    out = out.replace('{WEEK_NUM}', '%d' % now.isocalendar()[1])
     if batt is not None:
         out = out.replace('{BATT}', '%d%%' % batt)
+        out = out.replace('{BATT_NUM}', '%d' % batt)
         out = out.replace('{BATT_ICON}', _batt_icon(batt))
     else:
         out = out.replace('{BATT}', '--')
+        out = out.replace('{BATT_NUM}', '--')
         out = out.replace('{BATT_ICON}', '')
     up = ctx.get('uptime')
     out = out.replace('{UPTIME}', up if up else '')
@@ -107,154 +262,1751 @@ def _batt_icon(pct):
     return '\u25a0\u25a1\u25a1\u25a1'
 
 
-def _seg_boxes(x, y, w, h, t):
-    mid = y + h // 2
+# ---------------------------------------------------------------------------
+# Background generator (cached)
+# ---------------------------------------------------------------------------
+
+def render_background(W, H, bg_hex, style='solid', bg_end_hex=None):
+    c0 = hex_to_rgb(bg_hex, (7, 9, 12))
+    if style == 'solid' or not bg_end_hex:
+        return Image.new('RGB', (W, H), c0)
+
+    c1 = hex_to_rgb(bg_end_hex, (14, 21, 34))
+    key = (W, H, c0, c1, style)
+    if key in _bg_cache:
+        _bg_cache.move_to_end(key)
+        return _bg_cache[key].copy()
+
+    # Build gradient at 1/8 scale for instant performance, then upsample smoothly.
+    sw = max(32, W // 8)
+    sh = max(32, H // 8)
+    buf = bytearray(sw * sh * 3)
+    idx = 0
+
+    if style == 'linear':
+        denom = max(1, sh - 1)
+        for y in range(sh):
+            t = y / float(denom)
+            r, g, b = blend_rgb(c0, c1, t)
+            row = bytes((r, g, b)) * sw
+            buf[idx:idx + sw * 3] = row
+            idx += sw * 3
+    else:
+        # radial: center = c1 (glow), edges = c0
+        # vignette: center = c1 (softer center), corners = c0 (darker vignette)
+        cx = (sw - 1) * 0.5
+        cy = (sh - 1) * (0.44 if style == 'radial' else 0.5)
+        max_d = math.hypot(cx, cy) or 1.0
+        for y in range(sh):
+            dy = (y - cy) / max_d
+            dy2 = dy * dy
+            for x in range(sw):
+                dx = (x - cx) / max_d
+                d = math.sqrt(dx * dx + dy2)
+                if style == 'radial':
+                    t = max(0.0, 1.0 - min(1.0, d * 1.12))
+                    t = t * t
+                    r, g, b = blend_rgb(c0, c1, t)
+                else:
+                    t = max(0.0, 1.0 - min(1.0, d * 0.95))
+                    t = math.sqrt(t)
+                    r, g, b = blend_rgb(c0, c1, t)
+                buf[idx] = r
+                buf[idx + 1] = g
+                buf[idx + 2] = b
+                idx += 3
+
+    small = Image.frombytes('RGB', (sw, sh), bytes(buf))
+    img = small.resize((W, H), Image.BILINEAR)
+    _cache_put(_bg_cache, key, img)
+    return img.copy()
+
+
+# ---------------------------------------------------------------------------
+# Fast local layer + optional glow / opacity compositing
+# ---------------------------------------------------------------------------
+
+def _bake_glow(layer_rgba, glow):
+    """Return an RGBA image with a fast downscaled Gaussian bloom baked beneath."""
+    if not glow or glow <= 0.01:
+        return layer_rgba
+    lw, lh = layer_rgba.size
+    if lw <= 0 or lh <= 0:
+        return layer_rgba
+    g_strength = min(1.0, max(0.0, float(glow)))
+    scale = 4
+    gw = max(4, lw // scale)
+    gh = max(4, lh // scale)
+    small = layer_rgba.resize((gw, gh), Image.BILINEAR)
+    blur_r = max(2.0, (min(lw, lh) * 0.045) / scale + 2.5 * g_strength)
+    blurred = small.filter(ImageFilter.GaussianBlur(radius=blur_r))
+    r, g, b, a = blurred.split()
+    a = a.point(lambda p: min(255, int(p * (0.85 * g_strength))))
+    blurred = Image.merge('RGBA', (r, g, b, a)).resize((lw, lh), Image.BILINEAR)
+    return Image.alpha_composite(blurred, layer_rgba)
+
+
+def _composite_layer(base_img, layer_rgba, dest_xy, glow=0.0, opacity=1.0):
+    """Alpha-composite an RGBA layer onto RGB base_img with optional bloom glow."""
+    if opacity <= 0.0:
+        return
+    lw, lh = layer_rgba.size
+    if lw <= 0 or lh <= 0:
+        return
+
+    if glow and glow > 0.01:
+        layer_rgba = _bake_glow(layer_rgba, glow)
+
+    if opacity < 0.999:
+        r, g, b, a = layer_rgba.split()
+        a = a.point(lambda p: int(p * opacity))
+        layer_rgba = Image.merge('RGBA', (r, g, b, a))
+
+    dx, dy = int(round(dest_xy[0])), int(round(dest_xy[1]))
+    _paste_rgba(base_img, layer_rgba, dx, dy)
+
+
+def _paste_rgba(base_rgb, overlay_rgba, dx, dy):
+    """Alpha-composite overlay_rgba onto base_rgb in place using native C paste."""
+    base_rgb.paste(overlay_rgba, (dx, dy), overlay_rgba)
+
+
+# ---------------------------------------------------------------------------
+# 7-Segment, Rounded, Outline, Matrix, Flip, Minimal Digits
+# ---------------------------------------------------------------------------
+
+def _seg_polygons(x, y, w, h, t, slant=0.0):
+    """Return 6-point hexagonal beveled polygons for segments a..g."""
+    gap = max(1.5, t * 0.14)
+    half_t = t * 0.5
+    mid = y + h * 0.5
+
+    def shear(pts):
+        if abs(slant) < 1e-4:
+            return pts
+        return [(px + (mid - py) * slant, py) for px, py in pts]
+
+    # Horizontal segments: a (top), g (middle), d (bottom)
+    def hseg(y_center, is_mid=False):
+        if is_mid:
+            xl = x + half_t + gap * 0.8
+            xr = x + w - half_t - gap * 0.8
+            yt = y_center - half_t
+            yb = y_center + half_t
+            return shear([
+                (xl, y_center),
+                (xl + half_t, yt),
+                (xr - half_t, yt),
+                (xr, y_center),
+                (xr - half_t, yb),
+                (xl + half_t, yb),
+            ])
+        xl = x + gap
+        xr = x + w - gap
+        yt = y_center - half_t
+        yb = y_center + half_t
+        if y_center < mid:
+            # top bar: flat top, beveled bottom corners
+            return shear([
+                (xl + half_t * 0.5, yt),
+                (xr - half_t * 0.5, yt),
+                (xr - half_t * 0.2, yt + half_t * 0.3),
+                (xr - t, yb),
+                (xl + t, yb),
+                (xl + half_t * 0.2, yt + half_t * 0.3),
+            ])
+        # bottom bar: flat bottom, beveled top corners
+        return shear([
+            (xl + t, yt),
+            (xr - t, yt),
+            (xr - half_t * 0.2, yb - half_t * 0.3),
+            (xr - half_t * 0.5, yb),
+            (xl + half_t * 0.5, yb),
+            (xl + half_t * 0.2, yb - half_t * 0.3),
+        ])
+
+    # Vertical segments
+    def vseg(x_left, y_top, y_bot, is_left=True, is_top=True):
+        yt = y_top + gap
+        yb = y_bot - gap
+        xr = x_left + t
+        if is_left:
+            # outer edge on left
+            in_top = yt + t * (0.95 if is_top else 0.55)
+            in_bot = yb - t * (0.55 if is_top else 0.95)
+            out_top = yt + (half_t * 0.3 if is_top else half_t * 0.5)
+            out_bot = yb - (half_t * 0.5 if is_top else half_t * 0.3)
+            return shear([
+                (x_left, out_top),
+                (x_left + half_t * 0.3, yt),
+                (xr, in_top),
+                (xr, in_bot),
+                (x_left + half_t * 0.3, yb),
+                (x_left, out_bot),
+            ])
+        in_top = yt + t * (0.95 if is_top else 0.55)
+        in_bot = yb - t * (0.55 if is_top else 0.95)
+        out_top = yt + (half_t * 0.3 if is_top else half_t * 0.5)
+        out_bot = yb - (half_t * 0.5 if is_top else half_t * 0.3)
+        return shear([
+            (xr, out_top),
+            (xr, out_bot),
+            (xr - half_t * 0.3, yb),
+            (x_left, in_bot),
+            (x_left, in_top),
+            (xr - half_t * 0.3, yt),
+        ])
+
     return {
-        'a': (x + t, y, x + w - t, y + t),
-        'b': (x + w - t, y + t, x + w, mid - t // 4),
-        'c': (x + w - t, mid + t // 4, x + w, y + h - t),
-        'd': (x + t, y + h - t, x + w - t, y + h),
-        'e': (x, mid + t // 4, x + t, y + h - t),
-        'f': (x, y + t, x + t, mid - t // 4),
-        'g': (x + t, y + h // 2 - t // 2, x + w - t, y + h // 2 + t // 2),
+        'a': hseg(y + half_t),
+        'd': hseg(y + h - half_t),
+        'g': hseg(mid, is_mid=True),
+        'f': vseg(x, y, mid, is_left=True, is_top=True),
+        'e': vseg(x, mid, y + h, is_left=True, is_top=False),
+        'b': vseg(x + w - t, y, mid, is_left=False, is_top=True),
+        'c': vseg(x + w - t, mid, y + h, is_left=False, is_top=False),
     }
 
 
-def draw_digit(draw, x, y, w, h, t, ch, color):
-    segs = SEG_ON.get(ch)
-    if not segs:
-        return
-    boxes = _seg_boxes(x, y, w, h, t)
-    for s in segs:
-        draw.rectangle(boxes[s], fill=color)
+def _seg_capsules(x, y, w, h, t, slant=0.0):
+    """Return endpoints ((x0, y0), (x1, y1)) for rounded pill segments a..g."""
+    half_t = t * 0.5
+    gap = max(2.5, t * 0.88)
+    mid_gap = max(2.5, t * 0.72)
+    mid = y + h * 0.5
+
+    def sh(px, py):
+        return (px + (mid - py) * slant, py)
+
+    return {
+        'a': (sh(x + gap, y + half_t), sh(x + w - gap, y + half_t)),
+        'g': (sh(x + gap, mid), sh(x + w - gap, mid)),
+        'd': (sh(x + gap, y + h - half_t), sh(x + w - gap, y + h - half_t)),
+        'f': (sh(x + half_t, y + gap), sh(x + half_t, mid - mid_gap)),
+        'e': (sh(x + half_t, mid + mid_gap), sh(x + half_t, y + h - gap)),
+        'b': (sh(x + w - half_t, y + gap), sh(x + w - half_t, mid - mid_gap)),
+        'c': (sh(x + w - half_t, mid + mid_gap), sh(x + w - half_t, y + h - gap)),
+    }
 
 
-def _digit_ink(ch, w, t):
-    """Ink extent of a digit inside its cell, as (left, right) offsets.
+def _draw_capsule(draw, p0, p1, thickness, fill):
+    r = thickness * 0.5
+    draw.line([p0, p1], fill=fill, width=max(1, int(round(thickness))))
+    draw.ellipse((p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r), fill=fill)
+    draw.ellipse((p1[0] - r, p1[1] - r, p1[0] + r, p1[1] + r), fill=fill)
 
-    The cell is w wide and the stroke thickness is t. A digit's ink starts
-    at 0 when it owns a left column (e/f), at t when it only owns
-    horizontal bars (a/d/g), and at w-t when it is a bare right-hand bar
-    ('1'). The right edge mirrors that.
-    """
+
+def _draw_outline_poly(draw, pts, color, width):
+    # Closed loop of lines with crisp mitered joins
+    loop = list(pts) + [pts[0]]
+    draw.line(loop, fill=color, width=max(1, int(round(width))), joint='curve')
+
+
+def _digit_ink(ch, w, t, ghost=False):
+    if ghost:
+        return 0, w
     segs = SEG_ON.get(ch, '')
     if not segs:
         return 0, 0
     if 'e' in segs or 'f' in segs:
         left = 0
     elif 'a' in segs or 'd' in segs or 'g' in segs:
-        left = t
+        left = int(t * 0.4)
     else:
-        left = w - t            # '1': only segments b and c
+        left = w - t
     if 'b' in segs or 'c' in segs:
         right = w
     else:
-        right = w - t
+        right = w - int(t * 0.4)
     return left, right
 
 
-def digits_metrics(text, height, weight=700, max_width=None):
-    """Geometry of a segmented string.
+def digits_metrics(text, height, weight=700, max_width=None, style='bevel',
+                   gap_ratio=0.11, slant=0.0, ghost=False):
+    """Compute segmented string geometry, scaling height proportionally if
+    max_width would be exceeded.
 
-    Returns (cells, total_ink, ...) where each cell is
-    (char, cell_width, ink_left, ink_right). Layout is driven by ink, not
-    by cell boxes, so a '1' does not push the group off centre.
-
-    When max_width is given, the height is scaled down until the ink fits,
-    so a large height can never push the group off the canvas.
+    Returns (cells, total_w, cell_w, stroke_t, gap, colon_w, eff_height).
     """
-    ratio = 0.56
-    gap_ratio = 0.08
-    colon_ratio = 0.16
-    stroke = 0.11 * (weight / 700.0)
+    height = max(24, int(round(height)))
+    gap_r = max(0.04, min(0.35, float(gap_ratio)))
+    if style == 'matrix':
+        ratio = 0.64
+        colon_ratio = 0.24
+    else:
+        ratio = 0.56
+        colon_ratio = 0.22
+    stroke = 0.115 * (max(250, min(1200, float(weight))) / 700.0)
+    stroke = max(0.055, min(0.18, stroke))
 
     def build(h):
-        w = int(h * ratio)
-        t = max(4, int(h * stroke))
-        gap = max(4, int(h * gap_ratio))
-        colon_w = int(h * colon_ratio)
+        w = max(12, int(round(h * ratio)))
+        t = max(4, int(round(h * stroke)))
+        gap = max(4, int(round(h * gap_r)))
+        colon_w = max(8, int(round(h * colon_ratio)))
         cells = []
         for ch in text:
             if ch == ':':
-                cells.append((':', colon_w, colon_w // 3, colon_w - colon_w // 3))
+                cells.append((':', colon_w, 0, colon_w))
+            elif ch == ' ':
+                sp = max(6, int(round(h * 0.22)))
+                cells.append((' ', sp, 0, sp))
             else:
-                l, r = _digit_ink(ch, w, t)
-                cells.append((ch, w, l, r))
+                if style == 'matrix' or ghost:
+                    cells.append((ch, w, 0, w))
+                else:
+                    l, r = _digit_ink(ch, w, t, ghost=False)
+                    cells.append((ch, w, l, r))
         total = sum(r - l for _, _, l, r in cells)
         if cells:
             total += gap * (len(cells) - 1)
-        return cells, total, w, t, gap, colon_w
+        slant_extra = int(round(abs(slant) * h * 0.5)) * 2
+        total_with_slant = total + slant_extra
+        return cells, total_with_slant, total, w, t, gap, colon_w
 
-    cells, total, w, t, gap, colon_w = build(height)
+    cells, total_s, total, w, t, gap, colon_w = build(height)
+    eff_h = height
+    if max_width and total_s > max_width:
+        scale = max_width / float(total_s)
+        eff_h = max(24, int(height * scale))
+        cells, total_s, total, w, t, gap, colon_w = build(eff_h)
+    return cells, total_s, w, t, gap, colon_w, eff_h
+
+
+def _split_flip_groups(text):
+    """Group characters for Solari flip cards: '18:08' -> [('card','18'), ('colon',':'), ('card','08')]."""
+    groups = []
+    buf = ''
+    for ch in text:
+        if ch in (':', ' '):
+            if buf:
+                groups.append(('card', buf))
+                buf = ''
+            groups.append(('colon' if ch == ':' else 'space', ch))
+        else:
+            buf += ch
+    if buf:
+        groups.append(('card', buf))
+    return groups
+
+
+def _measure_flip(text, height, max_width=None, gap_ratio=0.11):
+    groups = _split_flip_groups(text)
+    height = max(40, int(round(height)))
+
+    def build(h):
+        gap = max(8, int(round(h * max(0.06, gap_ratio * 0.7))))
+        items = []
+        for kind, val in groups:
+            if kind == 'card':
+                # Single digit -> narrower card; 2+ digits -> wide classic Solari card
+                if len(val) == 1:
+                    cw = int(round(h * 0.72))
+                elif len(val) == 2:
+                    cw = int(round(h * 1.18))
+                else:
+                    cw = int(round(h * (0.55 * len(val) + 0.16)))
+                items.append((kind, val, cw))
+            elif kind == 'colon':
+                items.append((kind, val, max(16, int(round(h * 0.14)))))
+            else:
+                items.append((kind, val, max(14, int(round(h * 0.18)))))
+        total = sum(cw for _, _, cw in items)
+        if items:
+            total += gap * (len(items) - 1)
+        return items, total, gap
+
+    items, total, gap = build(height)
+    eff_h = height
+    if max_width and total > max_width:
+        eff_h = max(40, int(height * (max_width / float(total))))
+        items, total, gap = build(eff_h)
+    return items, total, gap, eff_h
+
+
+def _fit_font_to_cap_height(font_name, target_h, sample='8'):
+    """Find font size whose ink height matches target_h."""
+    # DejaVu cap height is ~0.73 of em-size
+    guess = max(12, int(round(target_h / 0.73)))
+    f = load_font(font_name, guess)
+    bb = f.getbbox(sample)
+    ink_h = max(1, bb[3] - bb[1])
+    if abs(ink_h - target_h) > 2:
+        guess = max(12, int(round(guess * (target_h / float(ink_h)))))
+        f = load_font(font_name, guess)
+    return f
+
+
+def _measure_minimal_digits(text, height, font_name='bold', max_width=None,
+                            gap_ratio=0.11):
+    height = max(24, int(round(height)))
+    tracking_scale = max(0.0, (float(gap_ratio) - 0.10) * 0.8)
+
+    def build(h):
+        f = _fit_font_to_cap_height(font_name, h)
+        adv_gap = int(round(h * tracking_scale))
+        glyphs = []
+        ref_bb = f.getbbox('8')
+        ref_h = max(1, ref_bb[3] - ref_bb[1])
+        ref_mid_offset = (ref_bb[1] + ref_bb[3]) * 0.5
+        for ch in text:
+            bb = f.getbbox(ch) if ch != ' ' else (0, 0, int(h * 0.25), ref_h)
+            gw = max(1, bb[2] - bb[0])
+            if ch == ':':
+                pad = max(6, int(round(h * 0.08)))
+                glyphs.append((ch, gw + pad * 2, bb, pad))
+            else:
+                # Tabularize digits slightly using '0' width for calm stability
+                zbb = f.getbbox('0')
+                zw = max(gw, zbb[2] - zbb[0])
+                glyphs.append((ch, zw, bb, (zw - gw) // 2))
+        total = sum(gw for _, gw, _, _ in glyphs)
+        if glyphs:
+            total += adv_gap * (len(glyphs) - 1)
+        return f, glyphs, total, adv_gap, ref_h, ref_mid_offset
+
+    f, glyphs, total, adv_gap, ref_h, ref_mid = build(height)
+    eff_h = ref_h
     if max_width and total > max_width:
         scale = max_width / float(total)
-        height = max(24, int(height * scale))
-        cells, total, w, t, gap, colon_w = build(height)
-    return cells, total, w, t, gap, colon_w
+        f, glyphs, total, adv_gap, ref_h, ref_mid = build(max(24, int(height * scale)))
+        eff_h = ref_h
+    return f, glyphs, total, adv_gap, eff_h, ref_mid
 
 
-def draw_digits(draw, text, cx, y, height, color, accent, weight=700,
-                max_width=None):
-    """Draw a segmented time string centred on cx, top edge at y."""
-    if not text:
+def _colon_visible(el, ctx):
+    if not el.get('colon_blink', False):
+        return True
+    now = ctx.get('now') or datetime.datetime.now()
+    return (now.second % 2) == 0
+
+
+def _draw_colon_shape(draw, cx, y, h, size, style, fill, slant=0.0):
+    if style == 'none':
         return
-    cells, total, w, t, gap, colon_w = digits_metrics(text, height, weight,
-                                                       max_width)
-    cursor = int(cx - total / 2)
-    for i, (ch, cw, l, r) in enumerate(cells):
-        cell_x = cursor - l
+    mid = y + h * 0.5
+    for frac in (0.33, 0.67):
+        cy = y + h * frac
+        sx = cx + (mid - cy) * slant
+        r = size * 0.5
+        if style == 'dots':
+            draw.ellipse((sx - r, cy - r, sx + r, cy + r), fill=fill)
+        elif style == 'diamonds':
+            r2 = r * 1.18
+            draw.polygon([(sx, cy - r2), (sx + r2, cy),
+                          (sx, cy + r2), (sx - r2, cy)], fill=fill)
+        else:  # bars
+            bw = r * 0.85
+            bh = r * 1.6
+            draw.rounded_rectangle((sx - bw, cy - bh, sx + bw, cy + bh),
+                                   radius=max(2, bw * 0.4), fill=fill)
+
+
+def _draw_digits_element(img, el, value, W, ctx, bg_rgb):
+    if not value:
+        return
+    style = el.get('style', 'bevel')
+    color = hex_to_rgb(el.get('color'), (232, 240, 255))
+    accent = hex_to_rgb(el.get('accent'), (255, 176, 74))
+    maxw = el.get('max_width') or int(W * 0.90)
+    height = el.get('height', 460)
+    weight = el.get('weight', 700)
+    align = el.get('align', 'center')
+    glow = float(el.get('glow', 0.0) or 0.0)
+    opacity = float(el.get('opacity', 1.0))
+    slant = float(el.get('slant', 0.0) or 0.0)
+    gap_ratio = float(el.get('gap_ratio', 0.11) or 0.11)
+    ghost = bool(el.get('ghost', True))
+    ghost_opacity = float(el.get('ghost_opacity', 0.09) or 0.09)
+    ghost_rgb = (hex_to_rgb(el['ghost_color'], color)
+                 if el.get('ghost_color') else blend_rgb(bg_rgb, color, 0.75))
+    colon_style = el.get('colon_style', 'dots')
+    colon_on = _colon_visible(el, ctx)
+
+    if style == 'flip':
+        _draw_flip_digits(img, el, value, maxw, color, accent, opacity, glow,
+                          colon_style, colon_on)
+        return
+
+    if style == 'minimal':
+        _draw_minimal_digits(img, el, value, maxw, color, accent, opacity,
+                             glow, colon_on, gap_ratio)
+        return
+
+    # Segmented / Matrix / Rounded / Outline styles rendered with 2x AA on local layer
+    cells, total_s, cell_w, t, gap, colon_w, eff_h = digits_metrics(
+        value, height, weight, maxw, style=style, gap_ratio=gap_ratio,
+        slant=slant, ghost=ghost)
+
+    if align == 'left':
+        left_x = el['x']
+    elif align == 'right':
+        left_x = el['x'] - total_s
+    else:
+        left_x = el['x'] - total_s * 0.5
+
+    pad = int(round(max(24, eff_h * (0.14 if glow > 0.01 else 0.04))))
+    layer_w = max(8, int(math.ceil(total_s)) + pad * 2)
+    layer_h = max(8, int(math.ceil(eff_h)) + pad * 2)
+
+    cache_key = (
+        style, value, eff_h, round(total_s, 1), color, accent, weight,
+        colon_style, colon_on, ghost, ghost_rgb, round(ghost_opacity, 3),
+        round(slant, 3), round(gap_ratio, 3), round(glow, 2), pad
+    )
+    if cache_key in _digits_cache:
+        _digits_cache.move_to_end(cache_key)
+        canvas = _digits_cache[cache_key]
+    else:
+        # Render at 2x if small/medium, 1x if giant, for speed + crisp diagonals
+        ss = 2 if (layer_w * layer_h) <= 1400000 else 1
+        canvas = Image.new('RGBA', (layer_w * ss, layer_h * ss), (0, 0, 0, 0))
+        d = ImageDraw.Draw(canvas)
+
+        slant_half = abs(slant) * eff_h * 0.5
+        ox = (pad + slant_half) * ss
+        oy = pad * ss
+        sh = eff_h * ss
+        st = t * ss
+        sgap = gap * ss
+
+        cursor = ox
+        for ch, cw, l, r in cells:
+            scw = cw * ss
+            cell_x = cursor - l * ss
+            if ch == ':':
+                cx = cell_x + scw * 0.5
+                dot_sz = max(6 * ss, st * 1.15)
+                if ghost and not colon_on:
+                    _draw_colon_shape(d, cx, oy, sh, dot_sz, colon_style,
+                                      rgba(ghost_rgb, ghost_opacity), slant=slant)
+                elif colon_on:
+                    _draw_colon_shape(d, cx, oy, sh, dot_sz, colon_style,
+                                      rgba(accent, 1.0), slant=slant)
+            elif ch == ' ':
+                pass
+            elif style == 'matrix':
+                _draw_matrix_char(d, cell_x, oy, scw, sh, ch, color, ghost,
+                                  ghost_rgb, ghost_opacity, slant)
+            elif style == 'rounded':
+                caps = _seg_capsules(cell_x, oy, scw, sh, st, slant=slant)
+                on = SEG_ON.get(ch, '')
+                if ghost:
+                    gfill = rgba(ghost_rgb, ghost_opacity)
+                    for s in ALL_SEGS:
+                        if s not in on:
+                            _draw_capsule(d, caps[s][0], caps[s][1], st, gfill)
+                cfill = rgba(color, 1.0)
+                for s in on:
+                    _draw_capsule(d, caps[s][0], caps[s][1], st, cfill)
+            elif style == 'outline':
+                polys = _seg_polygons(cell_x, oy, scw, sh, st, slant=slant)
+                on = SEG_ON.get(ch, '')
+                tube_w = max(2 * ss, int(round(st * 0.24)))
+                core_w = max(1 * ss, int(round(tube_w * 0.36)))
+                core_rgb = blend_rgb(color, (255, 255, 255), 0.68)
+                if ghost:
+                    gfill = rgba(ghost_rgb, ghost_opacity * 1.1)
+                    for s in ALL_SEGS:
+                        if s not in on:
+                            _draw_outline_poly(d, polys[s], gfill, max(1 * ss, tube_w * 0.6))
+                for s in on:
+                    _draw_outline_poly(d, polys[s], rgba(color, 1.0), tube_w)
+                    _draw_outline_poly(d, polys[s], rgba(core_rgb, 0.92), core_w)
+            else:  # 'bevel'
+                polys = _seg_polygons(cell_x, oy, scw, sh, st, slant=slant)
+                on = SEG_ON.get(ch, '')
+                if ghost:
+                    gfill = rgba(ghost_rgb, ghost_opacity)
+                    for s in ALL_SEGS:
+                        if s not in on:
+                            d.polygon(polys[s], fill=gfill)
+                cfill = rgba(color, 1.0)
+                for s in on:
+                    d.polygon(polys[s], fill=cfill)
+
+            cursor += (r - l) * ss + sgap
+
+        if ss > 1:
+            canvas = canvas.resize((layer_w, layer_h), Image.BILINEAR)
+        if glow and glow > 0.01:
+            canvas = _bake_glow(canvas, glow)
+        _cache_put(_digits_cache, cache_key, canvas)
+
+    _composite_layer(img, canvas, (left_x - pad, el['y'] - pad),
+                     glow=0.0, opacity=opacity)
+
+
+def _draw_matrix_char(draw, x, y, w, h, ch, color, ghost, ghost_rgb,
+                      ghost_opacity, slant=0.0):
+    grid = MATRIX_GLYPHS.get(ch)
+    if not grid:
+        return
+    cols, rows = 5, 7
+    step_x = w / float(cols)
+    step_y = h / float(rows)
+    dot_r = min(step_x, step_y) * 0.37
+    mid = y + h * 0.5
+    on_fill = rgba(color, 1.0)
+    hi_fill = rgba(blend_rgb(color, (255, 255, 255), 0.45), 0.75)
+    off_fill = rgba(ghost_rgb, ghost_opacity)
+
+    for row_i, row_str in enumerate(grid):
+        cy = y + (row_i + 0.5) * step_y
+        for col_i, bit in enumerate(row_str):
+            cx = x + (col_i + 0.5) * step_x + (mid - cy) * slant
+            if bit == '1':
+                draw.ellipse((cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r),
+                             fill=on_fill)
+                hr = dot_r * 0.38
+                draw.ellipse((cx - hr, cy - hr, cx + hr, cy + hr), fill=hi_fill)
+            elif ghost:
+                gr = dot_r * 0.78
+                draw.ellipse((cx - gr, cy - gr, cx + gr, cy + gr), fill=off_fill)
+
+
+def _draw_flip_digits(img, el, value, maxw, color, accent, opacity, glow,
+                      colon_style, colon_on):
+    gap_ratio = float(el.get('gap_ratio', 0.11) or 0.11)
+    items, total, gap, eff_h = _measure_flip(
+        value, el.get('height', 500), maxw, gap_ratio=gap_ratio)
+    align = el.get('align', 'center')
+    if align == 'left':
+        left_x = el['x']
+    elif align == 'right':
+        left_x = el['x'] - total
+    else:
+        left_x = el['x'] - total * 0.5
+
+    card_rgb = hex_to_rgb(el.get('card_color'), (23, 27, 35))
+    border_rgb = hex_to_rgb(el.get('border_color'), (42, 49, 64))
+    top_rgb = blend_rgb(card_rgb, (255, 255, 255), 0.05)
+    bot_rgb = blend_rgb(card_rgb, (0, 0, 0), 0.14)
+    radius_ratio = max(0.02, min(0.28, float(el.get('radius', 0.12) or 0.12)))
+    font_name = el.get('font', 'bold') or 'bold'
+
+    pad = max(28, int(round(eff_h * 0.08)))
+    layer_w = int(math.ceil(total)) + pad * 2
+    layer_h = int(math.ceil(eff_h)) + pad * 2
+
+    cache_key = (
+        'flip', value, eff_h, round(total, 1), color, accent,
+        card_rgb, border_rgb, round(radius_ratio, 3), font_name,
+        colon_style, colon_on, pad
+    )
+    if cache_key in _digits_cache:
+        _digits_cache.move_to_end(cache_key)
+        canvas = _digits_cache[cache_key]
+    else:
+        canvas = Image.new('RGBA', (layer_w, layer_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(canvas)
+
+        cursor = pad
+        y0 = pad
+        cr = max(8, int(round(eff_h * radius_ratio)))
+        seam_h = max(4, int(round(eff_h * 0.014)))
+        mid_y = y0 + eff_h * 0.5
+
+        for kind, val, cw in items:
+            if kind == 'card':
+                # Subtle drop shadow
+                sh_off = max(4, int(round(eff_h * 0.018)))
+                d.rounded_rectangle(
+                    (cursor, y0 + sh_off, cursor + cw, y0 + eff_h + sh_off),
+                    radius=cr, fill=(0, 0, 0, 120))
+
+                # Main card body (bottom slightly darker, top slightly lighter)
+                d.rounded_rectangle(
+                    (cursor, y0, cursor + cw, y0 + eff_h),
+                    radius=cr, fill=rgba(bot_rgb, 1.0))
+
+                # Top flap half
+                top_mask = Image.new('L', (cw, eff_h), 0)
+                tm_d = ImageDraw.Draw(top_mask)
+                tm_d.rounded_rectangle((0, 0, cw, eff_h), radius=cr, fill=255)
+                tm_d.rectangle((0, eff_h // 2, cw, eff_h), fill=0)
+                top_fill = Image.new('RGBA', (cw, eff_h), rgba(top_rgb, 1.0))
+                canvas.paste(top_fill, (int(cursor), int(y0)), top_mask)
+
+                # Crisp outer bezel border
+                bw = max(2, int(round(eff_h * 0.005)))
+                d.rounded_rectangle(
+                    (cursor, y0, cursor + cw, y0 + eff_h),
+                    radius=cr, outline=rgba(border_rgb, 0.95), width=bw)
+
+                # Inner top highlight hairline
+                d.line([(cursor + cr, y0 + bw), (cursor + cw - cr, y0 + bw)],
+                       fill=rgba(blend_rgb(border_rgb, (255, 255, 255), 0.25), 0.55),
+                       width=max(1, bw // 2))
+
+                # Render crisp large digits inside card
+                target_text_h = eff_h * 0.64
+                f = _fit_font_to_cap_height(font_name, target_text_h, sample='8')
+                bb = f.getbbox(val)
+                tw = bb[2] - bb[0]
+                max_tw = cw * 0.84
+                if tw > max_tw:
+                    scale = max_tw / float(tw)
+                    f = _fit_font_to_cap_height(font_name, target_text_h * scale,
+                                                sample='8')
+                    bb = f.getbbox(val)
+                    tw = bb[2] - bb[0]
+                th = bb[3] - bb[1]
+                tx = cursor + (cw - tw) * 0.5 - bb[0]
+                ty = y0 + (eff_h - th) * 0.5 - bb[1]
+                d.text((tx, ty), val, font=f, fill=rgba(color, 1.0))
+
+                # Horizontal mechanical split seam
+                d.rectangle(
+                    (cursor + bw, mid_y - seam_h * 0.5,
+                     cursor + cw - bw, mid_y + seam_h * 0.5),
+                    fill=(4, 6, 10, 235))
+                # Subtle specular bottom edge of seam
+                d.line(
+                    [(cursor + bw * 2, mid_y + seam_h * 0.5 + 1),
+                     (cursor + cw - bw * 2, mid_y + seam_h * 0.5 + 1)],
+                    fill=rgba(blend_rgb(card_rgb, (255, 255, 255), 0.14), 0.55),
+                    width=1)
+
+                # Left & right mechanical hinge pins
+                hinge_w = max(8, int(round(cw * 0.028)))
+                hinge_h = max(24, int(round(eff_h * 0.11)))
+                hinge_c = rgba(blend_rgb(border_rgb, (160, 175, 200), 0.25), 0.9)
+                d.rounded_rectangle(
+                    (cursor - 1, mid_y - hinge_h * 0.5,
+                     cursor + hinge_w, mid_y + hinge_h * 0.5),
+                    radius=max(2, hinge_w // 3), fill=hinge_c)
+                d.rounded_rectangle(
+                    (cursor + cw - hinge_w, mid_y - hinge_h * 0.5,
+                     cursor + cw + 1, mid_y + hinge_h * 0.5),
+                    radius=max(2, hinge_w // 3), fill=hinge_c)
+
+            elif kind == 'colon':
+                cx = cursor + cw * 0.5
+                dot_sz = max(10, eff_h * 0.055)
+                if colon_on:
+                    _draw_colon_shape(d, cx, y0, eff_h, dot_sz, colon_style,
+                                      rgba(accent, 1.0))
+                else:
+                    _draw_colon_shape(d, cx, y0, eff_h, dot_sz, colon_style,
+                                      rgba(border_rgb, 0.4))
+
+            cursor += cw + gap
+        _cache_put(_digits_cache, cache_key, canvas)
+
+    _composite_layer(img, canvas, (left_x - pad, el['y'] - pad),
+                     glow=glow, opacity=opacity)
+
+
+def _draw_minimal_digits(img, el, value, maxw, color, accent, opacity, glow,
+                         colon_on, gap_ratio):
+    font_name = el.get('font', 'bold') or 'bold'
+    f, glyphs, total, adv_gap, eff_h, ref_mid = _measure_minimal_digits(
+        value, el.get('height', 400), font_name=font_name, max_width=maxw,
+        gap_ratio=gap_ratio)
+    align = el.get('align', 'center')
+    if align == 'left':
+        left_x = el['x']
+    elif align == 'right':
+        left_x = el['x'] - total
+    else:
+        left_x = el['x'] - total * 0.5
+
+    pad = max(24, int(round(eff_h * (0.16 if glow > 0.01 else 0.05))))
+    layer_w = int(math.ceil(total)) + pad * 2
+    layer_h = int(math.ceil(eff_h)) + pad * 2
+    canvas = Image.new('RGBA', (layer_w, layer_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(canvas)
+
+    ref_bb = f.getbbox('8')
+    baseline_y = pad - ref_bb[1]
+    colon_style = el.get('colon_style', 'dots')
+
+    cursor = pad
+    for ch, gw, bb, x_off in glyphs:
         if ch == ':':
-            for frac in (0.34, 0.66):
-                cy = int(y + height * frac)
-                draw.rectangle((cell_x + cw // 3, cy - t,
-                                cell_x + cw * 2 // 3, cy + t), fill=accent)
+            if colon_style == 'none':
+                pass
+            else:
+                cx = cursor + gw * 0.5
+                dot_sz = max(8, eff_h * 0.095)
+                if colon_on:
+                    _draw_colon_shape(d, cx, pad, eff_h, dot_sz, colon_style,
+                                      rgba(accent, 1.0))
+                else:
+                    _draw_colon_shape(d, cx, pad, eff_h, dot_sz, colon_style,
+                                      rgba(accent, 0.14))
+        elif ch != ' ':
+            d.text((cursor + x_off - bb[0], baseline_y), ch, font=f,
+                   fill=rgba(color, 1.0))
+        cursor += gw + adv_gap
+
+    _composite_layer(img, canvas, (left_x - pad, el['y'] - pad),
+                     glow=glow, opacity=opacity)
+
+
+# ---------------------------------------------------------------------------
+# Analog Clock (2x supersampled cached dial + anti-aliased hands)
+# ---------------------------------------------------------------------------
+
+def _analog_dial_plate(style, radius, color, accent, face_rgb, border_rgb,
+                       tick_rgb, show_numbers):
+    """Build or retrieve cached 2x-resolution static analog dial plate."""
+    key = (style, radius, color, accent, face_rgb, border_rgb, tick_rgb,
+           bool(show_numbers))
+    if key in _dial_cache:
+        _dial_cache.move_to_end(key)
+        return _dial_cache[key]
+
+    ss = 2
+    pad = max(14, int(round(radius * 0.06)))
+    size = (radius + pad) * 2
+    S = size * ss
+    R = radius * ss
+    cx = cy = S * 0.5
+
+    dial = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(dial)
+
+    # Outer soft shadow
+    if style != 'minimal':
+        d.ellipse((cx - R - 4 * ss, cy - R - 2 * ss,
+                   cx + R + 4 * ss, cy + R + 6 * ss),
+                  fill=(0, 0, 0, 90))
+
+    # Main dial face
+    d.ellipse((cx - R, cy - R, cx + R, cy + R), fill=rgba(face_rgb, 1.0))
+
+    # Subtle recessed inner ring for depth
+    if style == 'chronograph':
+        inner_r = R * 0.72
+        inner_c = blend_rgb(face_rgb, (0, 0, 0), 0.22)
+        d.ellipse((cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r),
+                  fill=rgba(inner_c, 1.0),
+                  outline=rgba(border_rgb, 0.45), width=max(2, ss))
+        # Outer chapter ring hairline
+        ch_r = R * 0.94
+        d.ellipse((cx - ch_r, cy - ch_r, cx + ch_r, cy + ch_r),
+                  outline=rgba(border_rgb, 0.55), width=max(2, ss))
+    elif style in ('swiss', 'braun'):
+        bezel_w = max(4, int(round(R * (0.016 if style == 'swiss' else 0.02))))
+        d.ellipse((cx - R, cy - R, cx + R, cy + R),
+                  outline=rgba(border_rgb, 0.95), width=bezel_w)
+    elif style == 'minimal':
+        d.ellipse((cx - R, cy - R, cx + R, cy + R),
+                  outline=rgba(border_rgb, 0.55), width=max(2, int(R * 0.008)))
+
+    if style == 'chronograph':
+        bezel_w = max(5, int(round(R * 0.022)))
+        d.ellipse((cx - R, cy - R, cx + R, cy + R),
+                  outline=rgba(border_rgb, 1.0), width=bezel_w)
+
+    # Tick marks
+    for i in range(60):
+        ang = math.radians(i * 6.0 - 90.0)
+        ca, sa = math.cos(ang), math.sin(ang)
+        is_hour = (i % 5 == 0)
+        is_card = (i % 15 == 0)
+
+        if style == 'swiss':
+            if is_hour:
+                r_out = R * 0.90
+                r_in = R * (0.71 if is_card else 0.74)
+                tw = R * (0.044 if is_card else 0.036)
+                _draw_radial_bar(d, cx, cy, ang, r_in, r_out, tw,
+                                 rgba(color, 0.98))
+            else:
+                r_out = R * 0.90
+                r_in = R * 0.845
+                tw = R * 0.013
+                _draw_radial_bar(d, cx, cy, ang, r_in, r_out, tw,
+                                 rgba(tick_rgb, 0.8))
+
+        elif style == 'braun':
+            r_out = R * 0.91
+            r_in = R * (0.81 if is_hour else 0.855)
+            tw = R * (0.019 if is_hour else 0.009)
+            fill = rgba(color if is_hour else tick_rgb, 0.95 if is_hour else 0.6)
+            _draw_radial_bar(d, cx, cy, ang, r_in, r_out, tw, fill)
+
+        elif style == 'chronograph':
+            if i == 0:
+                # Iconic pilot triangle at 12 o'clock
+                p_tip = (cx, cy - R * 0.74)
+                p_l = (cx - R * 0.055, cy - R * 0.88)
+                p_r = (cx + R * 0.055, cy - R * 0.88)
+                d.polygon([p_tip, p_l, p_r], fill=rgba(accent, 1.0))
+            elif is_hour:
+                r_out = R * 0.88
+                r_in = R * (0.76 if is_card else 0.785)
+                tw = R * (0.032 if is_card else 0.022)
+                _draw_radial_bar(d, cx, cy, ang, r_in, r_out, tw,
+                                 rgba(color, 0.95))
+            else:
+                r_out = R * 0.90
+                r_in = R * 0.855
+                tw = R * 0.009
+                _draw_radial_bar(d, cx, cy, ang, r_in, r_out, tw,
+                                 rgba(tick_rgb, 0.55))
+
+        else:  # minimal
+            if is_hour:
+                dist = R * 0.84
+                dot_r = R * (0.024 if is_card else 0.013)
+                px = cx + ca * dist
+                py = cy + sa * dist
+                fill = rgba(color if is_card else tick_rgb,
+                            0.95 if is_card else 0.72)
+                d.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r),
+                          fill=fill)
+
+    # Optional numbers
+    if show_numbers:
+        if style == 'chronograph':
+            # Pilot 05..60 or 12/3/6/9
+            num_r = R * 0.62
+            fsize = max(14, int(round(R * 0.115)))
+            f = load_font('mono_bold', fsize)
+            for h_idx in (3, 6, 9):
+                ang = math.radians(h_idx * 30.0 - 90.0)
+                nx = cx + math.cos(ang) * num_r
+                ny = cy + math.sin(ang) * num_r
+                d.text((nx, ny), str(h_idx), font=f, fill=rgba(color, 0.85),
+                       anchor='mm')
         else:
-            draw_digit(draw, cell_x, y, cw, height, t, ch, color)
-        cursor += (r - l) + gap
+            num_r = R * (0.68 if style == 'braun' else 0.65)
+            fsize = max(14, int(round(R * (0.11 if style == 'braun' else 0.12))))
+            f = load_font('sans' if style == 'braun' else 'bold', fsize)
+            hours = range(1, 13) if style == 'braun' else (12, 3, 6, 9)
+            for h_idx in hours:
+                ang = math.radians(h_idx * 30.0 - 90.0)
+                nx = cx + math.cos(ang) * num_r
+                ny = cy + math.sin(ang) * num_r
+                d.text((nx, ny), str(h_idx), font=f, fill=rgba(color, 0.9),
+                       anchor='mm')
+
+    _cache_put(_dial_cache, key, (dial, pad, size))
+    return dial, pad, size
 
 
-def draw_text(draw, text, x, y, size, color, align='center', font='sans',
-              anchor='mm'):
-    if not text:
+def _draw_radial_bar(draw, cx, cy, angle_rad, r_in, r_out, width, fill):
+    ca, sa = math.cos(angle_rad), math.sin(angle_rad)
+    px, py = -sa * (width * 0.5), ca * (width * 0.5)
+    x0, y0 = cx + ca * r_in, cy + sa * r_in
+    x1, y1 = cx + ca * r_out, cy + sa * r_out
+    draw.polygon([
+        (x0 - px, y0 - py),
+        (x0 + px, y0 + py),
+        (x1 + px, y1 + py),
+        (x1 - px, y1 - py),
+    ], fill=fill)
+
+
+def _draw_tapered_hand(draw, cx, cy, angle_rad, back_len, tip_len,
+                       w_base, w_tip, fill):
+    ca, sa = math.cos(angle_rad), math.sin(angle_rad)
+    nx, ny = -sa, ca
+    bx, by = cx - ca * back_len, cy - sa * back_len
+    tx, ty = cx + ca * tip_len, cy + sa * tip_len
+    hb = w_base * 0.5
+    ht = w_tip * 0.5
+    draw.polygon([
+        (bx - nx * hb, by - ny * hb),
+        (bx + nx * hb, by + ny * hb),
+        (tx + nx * ht, ty + ny * ht),
+        (tx - nx * ht, ty - ny * ht),
+    ], fill=fill)
+
+
+def _draw_analog_element(img, el, ctx):
+    now = ctx.get('now') or datetime.datetime.now()
+    radius = max(40, int(round(el.get('radius', 340))))
+    style = el.get('style', 'swiss')
+    color = hex_to_rgb(el.get('color'), (242, 245, 250))
+    accent = hex_to_rgb(el.get('accent'), (230, 57, 70))
+    face_rgb = hex_to_rgb(el.get('face_color'), (16, 21, 30))
+    border_rgb = hex_to_rgb(el.get('border_color'), (44, 55, 73))
+    tick_rgb = (hex_to_rgb(el['tick_color'], color)
+                if el.get('tick_color') else blend_rgb(face_rgb, color, 0.58))
+    show_seconds = bool(el.get('show_seconds', True))
+    show_numbers = bool(el.get('show_numbers', False))
+    smooth = bool(el.get('smooth_sweep', True))
+    glow = float(el.get('glow', 0.0) or 0.0)
+    opacity = float(el.get('opacity', 1.0))
+
+    base_dial, pad, size = _analog_dial_plate(
+        style, radius, color, accent, face_rgb, border_rgb, tick_rgb,
+        show_numbers)
+
+    # Copy cached 2x dial and draw hands
+    ss = 2
+    work = base_dial.copy()
+    d = ImageDraw.Draw(work)
+    S = size * ss
+    R = radius * ss
+    cx = cy = S * 0.5
+
+    sec = now.second
+    minute = now.minute + (sec / 60.0 if smooth else 0.0)
+    hour = (now.hour % 12) + minute / 60.0
+
+    ang_h = math.radians(hour * 30.0 - 90.0)
+    ang_m = math.radians(minute * 6.0 - 90.0)
+    ang_s = math.radians(sec * 6.0 - 90.0)
+
+    # Subtle hand shadow offset
+    sh_off = max(2, int(round(R * 0.008)))
+
+    if style == 'swiss':
+        # Hour hand (Mondaine bold tapered baton)
+        _draw_tapered_hand(d, cx + sh_off, cy + sh_off, ang_h, R * 0.14, R * 0.55,
+                           R * 0.056, R * 0.044, (0, 0, 0, 95))
+        _draw_tapered_hand(d, cx, cy, ang_h, R * 0.14, R * 0.55,
+                           R * 0.056, R * 0.044, rgba(color, 1.0))
+        # Minute hand
+        _draw_tapered_hand(d, cx + sh_off, cy + sh_off, ang_m, R * 0.16, R * 0.80,
+                           R * 0.044, R * 0.032, (0, 0, 0, 95))
+        _draw_tapered_hand(d, cx, cy, ang_m, R * 0.16, R * 0.80,
+                           R * 0.044, R * 0.032, rgba(color, 1.0))
+        if show_seconds:
+            # Iconic red lollipop second hand
+            _draw_tapered_hand(d, cx, cy, ang_s, R * 0.24, R * 0.65,
+                               R * 0.018, R * 0.015, rgba(accent, 1.0))
+            lx = cx + math.cos(ang_s) * (R * 0.66)
+            ly = cy + math.sin(ang_s) * (R * 0.66)
+            lr = R * 0.058
+            d.ellipse((lx - lr, ly - lr, lx + lr, ly + lr),
+                      fill=rgba(accent, 1.0))
+            hub_r = R * 0.032
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(accent, 1.0))
+            pin_r = R * 0.012
+            d.ellipse((cx - pin_r, cy - pin_r, cx + pin_r, cy + pin_r),
+                      fill=rgba(face_rgb, 1.0))
+        else:
+            hub_r = R * 0.032
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(color, 1.0))
+
+    elif style == 'braun':
+        # Braun clean geometric straight hands with subtle rounded tips
+        _draw_tapered_hand(d, cx, cy, ang_h, R * 0.09, R * 0.54,
+                           R * 0.038, R * 0.034, rgba(color, 1.0))
+        _draw_tapered_hand(d, cx, cy, ang_m, R * 0.11, R * 0.81,
+                           R * 0.028, R * 0.022, rgba(color, 1.0))
+        if show_seconds:
+            _draw_tapered_hand(d, cx, cy, ang_s, R * 0.18, R * 0.84,
+                               R * 0.014, R * 0.010, rgba(accent, 1.0))
+            hub_r = R * 0.028
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(accent, 1.0))
+            pin_r = R * 0.011
+            d.ellipse((cx - pin_r, cy - pin_r, cx + pin_r, cy + pin_r),
+                      fill=rgba(face_rgb, 1.0))
+        else:
+            hub_r = R * 0.026
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(color, 1.0))
+
+    elif style == 'chronograph':
+        # Luminous sword hands
+        core_c = blend_rgb(color, (255, 255, 255), 0.55)
+        _draw_tapered_hand(d, cx, cy, ang_h, R * 0.12, R * 0.52,
+                           R * 0.052, R * 0.020, rgba(color, 1.0))
+        _draw_tapered_hand(d, cx, cy, ang_h, R * 0.02, R * 0.44,
+                           R * 0.020, R * 0.010, rgba(core_c, 0.9))
+        _draw_tapered_hand(d, cx, cy, ang_m, R * 0.14, R * 0.77,
+                           R * 0.038, R * 0.014, rgba(color, 1.0))
+        _draw_tapered_hand(d, cx, cy, ang_m, R * 0.02, R * 0.68,
+                           R * 0.014, R * 0.007, rgba(core_c, 0.9))
+        if show_seconds:
+            _draw_tapered_hand(d, cx, cy, ang_s, R * 0.22, R * 0.84,
+                               R * 0.014, R * 0.007, rgba(accent, 1.0))
+            hub_r = R * 0.034
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(accent, 1.0))
+            pin_r = R * 0.014
+            d.ellipse((cx - pin_r, cy - pin_r, cx + pin_r, cy + pin_r),
+                      fill=rgba(face_rgb, 1.0))
+        else:
+            hub_r = R * 0.030
+            d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                      fill=rgba(color, 1.0))
+
+    else:  # minimal
+        _draw_tapered_hand(d, cx, cy, ang_h, R * 0.08, R * 0.52,
+                           R * 0.032, R * 0.024, rgba(color, 1.0))
+        _draw_tapered_hand(d, cx, cy, ang_m, R * 0.10, R * 0.78,
+                           R * 0.022, R * 0.016, rgba(color, 1.0))
+        if show_seconds:
+            _draw_tapered_hand(d, cx, cy, ang_s, R * 0.16, R * 0.82,
+                               R * 0.011, R * 0.008, rgba(accent, 1.0))
+        hub_r = R * 0.024
+        d.ellipse((cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r),
+                  fill=rgba(accent if show_seconds else color, 1.0))
+
+    out = work.resize((size, size), Image.BILINEAR)
+    dest_x = el['x'] - size * 0.5
+    dest_y = el['y'] - size * 0.5
+    _composite_layer(img, out, (dest_x, dest_y), glow=glow, opacity=opacity)
+
+
+# ---------------------------------------------------------------------------
+# Progress Indicators (Bar / Dots / Ring)
+# ---------------------------------------------------------------------------
+
+def _progress_fraction(source, ctx):
+    now = ctx.get('now') or datetime.datetime.now()
+    if source == 'seconds':
+        return now.second / 59.0 if now.second > 0 else 0.0
+    if source == 'minutes':
+        return (now.minute + now.second / 60.0) / 60.0
+    if source == 'day':
+        return (now.hour * 3600 + now.minute * 60 + now.second) / 86400.0
+    if source == 'battery':
+        b = ctx.get('battery')
+        return max(0.0, min(1.0, (b if b is not None else 76) / 100.0))
+    return 0.5
+
+
+def _draw_progress_element(img, el, ctx):
+    shape = el.get('shape', 'bar')
+    source = el.get('source', 'seconds')
+    frac = max(0.0, min(1.0, _progress_fraction(source, ctx)))
+    color = hex_to_rgb(el.get('color'), (255, 176, 74))
+    track = hex_to_rgb(el.get('track_color'), (28, 36, 50))
+    glow = float(el.get('glow', 0.0) or 0.0)
+    opacity = float(el.get('opacity', 1.0))
+    align = el.get('align', 'center')
+
+    if shape == 'ring':
+        radius = max(24, int(round(el.get('radius', 180))))
+        thick = max(2, int(round(el.get('thickness', 12))))
+        pad = max(18, int(round(thick * 2.5 if glow > 0.01 else thick)))
+        size = (radius + pad) * 2
+        ss = 2
+        S = size * ss
+        R = radius * ss
+        T = thick * ss
+        cx = cy = S * 0.5
+
+        layer = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        bbox = (cx - R, cy - R, cx + R, cy + R)
+        # Track ring
+        d.ellipse(bbox, outline=rgba(track, 1.0), width=T)
+
+        # Active arc starting at -90 deg (12 o'clock)
+        if frac > 0.002:
+            end_deg = -90.0 + frac * 360.0
+            d.arc(bbox, start=-90.0, end=end_deg, fill=rgba(color, 1.0), width=T)
+            # Round endcaps for crisp luxury polish
+            cap_r = T * 0.5
+            r_mid = R - cap_r
+            for deg in (-90.0, end_deg):
+                rad = math.radians(deg)
+                px = cx + math.cos(rad) * r_mid
+                py = cy + math.sin(rad) * r_mid
+                d.ellipse((px - cap_r, py - cap_r, px + cap_r, py + cap_r),
+                          fill=rgba(color, 1.0))
+
+        out = layer.resize((size, size), Image.LANCZOS)
+        _composite_layer(img, out, (el['x'] - size * 0.5, el['y'] - size * 0.5),
+                         glow=glow, opacity=opacity)
         return
-    f = load_font(font, size)
-    draw.text((x, y), text, font=f, fill=color, anchor=anchor)
+
+    w = max(20, int(round(el.get('w', 640))))
+    h = max(4, int(round(el.get('h', 8))))
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - w
+    else:
+        x0 = el['x'] - w * 0.5
+    y0 = el['y']
+
+    pad = max(14, int(round(h * 2.5 if glow > 0.01 else 6)))
+    lw = w + pad * 2
+    lh = h + pad * 2
+
+    if shape == 'dots':
+        segs = max(6, min(60, int(round(el.get('segments', 60)))))
+        ss = 2
+        layer = Image.new('RGBA', (lw * ss, lh * ss), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        dot_d = min(h, (w / float(segs)) * 0.72) * ss
+        dot_r = max(2.0, dot_d * 0.5)
+        span = (w - dot_d / ss) * ss
+        step = span / float(max(1, segs - 1))
+        lit_count = int(round(frac * segs))
+        cy = (pad + h * 0.5) * ss
+        hi_color = blend_rgb(color, (255, 255, 255), 0.35)
+        for i in range(segs):
+            cx = (pad * ss) + dot_r + i * step
+            if i < lit_count:
+                r_use = dot_r * (1.22 if i == lit_count - 1 else 1.0)
+                fill = rgba(hi_color if i == lit_count - 1 else color, 1.0)
+            else:
+                r_use = dot_r * 0.82
+                fill = rgba(track, 1.0)
+            d.ellipse((cx - r_use, cy - r_use, cx + r_use, cy + r_use),
+                      fill=fill)
+        out = layer.resize((lw, lh), Image.LANCZOS)
+        _composite_layer(img, out, (x0 - pad, y0 - pad),
+                         glow=glow, opacity=opacity)
+        return
+
+    # Bar shape
+    layer = Image.new('RGBA', (lw, lh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    rad = max(1, h // 2)
+    d.rounded_rectangle((pad, pad, pad + w, pad + h), radius=rad,
+                        fill=rgba(track, 1.0))
+    fill_w = int(round(w * frac))
+    if fill_w >= 2:
+        fill_w = max(min(w, h), fill_w) if fill_w > 0 else 0
+        d.rounded_rectangle((pad, pad, pad + fill_w, pad + h), radius=rad,
+                            fill=rgba(color, 1.0))
+    _composite_layer(img, layer, (x0 - pad, y0 - pad),
+                     glow=glow, opacity=opacity)
 
 
-def render(orientation, layout, ctx=None):
-    """Render one orientation of a layout into a PIL RGB image."""
-    lay = L.normalize(layout)
-    sec = lay.get(orientation) or {}
+# ---------------------------------------------------------------------------
+# Text (with letter spacing & optional pill badge) & Rect (with rounded corners)
+# ---------------------------------------------------------------------------
+
+def _measure_text_run(f, text, letter_spacing=0):
+    if not text:
+        return 0, 0, (0, 0, 0, 0)
+    if not letter_spacing:
+        bb = f.getbbox(text)
+        return bb[2] - bb[0], bb[3] - bb[1], bb
+    # Measure per-character with tracking
+    total_w = 0.0
+    min_y = 10**9
+    max_y = -10**9
+    for i, ch in enumerate(text):
+        adv = f.getlength(ch)
+        bb = f.getbbox(ch)
+        if bb:
+            min_y = min(min_y, bb[1])
+            max_y = max(max_y, bb[3])
+        total_w += adv
+        if i < len(text) - 1:
+            total_w += letter_spacing
+    if min_y > max_y:
+        min_y, max_y = 0, 0
+    return int(round(total_w)), int(round(max_y - min_y)), (0, min_y, int(round(total_w)), max_y)
+
+
+def _draw_text_element(img, el, value):
+    if not value:
+        return
+    if el.get('uppercase'):
+        value = value.upper()
+    size = max(8, int(round(el.get('size', 48))))
+    f = load_font(el.get('font', 'sans'), size)
+    ls = float(el.get('letter_spacing', 0) or 0)
+    color = hex_to_rgb(el.get('color'), (232, 240, 255))
+    opacity = float(el.get('opacity', 1.0))
+    bg_hex = (el.get('bg_color') or '').strip()
+    border_hex = (el.get('border_color') or '').strip()
+    has_pill = bool(bg_hex or border_hex)
+    pad_x = int(round(el.get('pad_x', 26))) if has_pill else 0
+    pad_y = int(round(el.get('pad_y', 12))) if has_pill else 0
+
+    tw, th, bb = _measure_text_run(f, value, ls)
+    box_w = tw + pad_x * 2
+    box_h = th + pad_y * 2
+
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - box_w
+    else:
+        x0 = el['x'] - box_w * 0.5
+    y0 = el['y'] - box_h * 0.5
+
+    margin = 4
+    layer = Image.new('RGBA', (int(math.ceil(box_w)) + margin * 2,
+                               int(math.ceil(box_h)) + margin * 2),
+                      (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    if has_pill:
+        rad = min(box_h // 2, max(0, int(round(el.get('radius', 999)))))
+        fill_c = rgba(hex_to_rgb(bg_hex), 1.0) if bg_hex else None
+        out_c = rgba(hex_to_rgb(border_hex), 1.0) if border_hex else None
+        d.rounded_rectangle(
+            (margin, margin, margin + box_w, margin + box_h),
+            radius=rad, fill=fill_c, outline=out_c, width=2 if out_c else 0)
+
+    tx = margin + pad_x - (bb[0] if not ls else 0)
+    ty = margin + pad_y - bb[1]
+    if not ls:
+        d.text((tx, ty), value, font=f, fill=rgba(color, 1.0))
+    else:
+        cx = tx
+        for ch in value:
+            d.text((cx, ty), ch, font=f, fill=rgba(color, 1.0))
+            cx += f.getlength(ch) + ls
+
+    _composite_layer(img, layer, (x0 - margin, y0 - margin),
+                     glow=0.0, opacity=opacity)
+
+
+def _draw_rect_element(img, el):
+    w = max(1, int(round(el.get('w', 800))))
+    h = max(1, int(round(el.get('h', 4))))
+    color = hex_to_rgb(el.get('color'), (32, 42, 56))
+    opacity = float(el.get('opacity', 1.0))
+    rad = max(0, int(round(el.get('radius', 0) or 0)))
+    border_hex = (el.get('border_color') or '').strip()
+    bw = max(0, int(round(el.get('border_width', 0) or 0)))
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - w
+    else:
+        x0 = el['x'] - w * 0.5
+    y0 = el['y']
+
+    if opacity >= 0.999 and rad == 0 and not (border_hex and bw > 0):
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([x0, y0, x0 + w, y0 + h], fill=color)
+        return
+
+    margin = max(2, bw)
+    layer = Image.new('RGBA', (w + margin * 2, h + margin * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    out_c = rgba(hex_to_rgb(border_hex), 1.0) if (border_hex and bw > 0) else None
+    d.rounded_rectangle(
+        (margin, margin, margin + w, margin + h),
+        radius=min(rad, min(w, h) // 2),
+        fill=rgba(color, 1.0),
+        outline=out_c,
+        width=bw if out_c else 0)
+    _composite_layer(img, layer, (x0 - margin, y0 - margin),
+                     glow=0.0, opacity=opacity)
+
+
+# ---------------------------------------------------------------------------
+# Calendar Widget (cached per day & style)
+# ---------------------------------------------------------------------------
+
+def _draw_calendar_element(img, el, ctx):
+    now = ctx.get('now') or datetime.datetime.now()
+    w = max(240, int(round(el.get('w', 920))))
+    h = max(240, int(round(el.get('h', 960))))
+    style = el.get('style', 'card')
+    lang = el.get('lang', 'zh')
+    week_start = el.get('week_start', 'mon')
+    color = hex_to_rgb(el.get('color'), (228, 235, 245))
+    accent = hex_to_rgb(el.get('accent'), (255, 176, 74))
+    today_fg = hex_to_rgb(el.get('today_text_color'), (8, 10, 15))
+    weekend_rgb = hex_to_rgb(el.get('weekend_color'), (255, 140, 107))
+    muted_rgb = hex_to_rgb(el.get('muted_color'), (96, 112, 138))
+    card_rgb = hex_to_rgb(el.get('card_color'), (16, 21, 31))
+    border_rgb = hex_to_rgb(el.get('border_color'), (34, 45, 64))
+    hi_style = el.get('highlight_style', 'circle')
+    show_header = bool(el.get('show_header', True))
+    show_other = bool(el.get('show_other_months', True))
+    show_grid = bool(el.get('show_grid', False))
+    radius = max(0, int(round(el.get('radius', 28) or 0)))
+    opacity = float(el.get('opacity', 1.0))
+
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - w
+    else:
+        x0 = el['x'] - w * 0.5
+    y0 = el['y']
+
+    cache_key = (
+        now.year, now.month, now.day, w, h, style, lang, week_start,
+        color, accent, today_fg, weekend_rgb, muted_rgb, card_rgb,
+        border_rgb, hi_style, show_header, show_other, show_grid, radius
+    )
+    if cache_key in _cal_cache:
+        _cal_cache.move_to_end(cache_key)
+        layer = _cal_cache[cache_key]
+    else:
+        layer = _render_calendar_layer(
+            now, w, h, style, lang, week_start, color, accent, today_fg,
+            weekend_rgb, muted_rgb, card_rgb, border_rgb, hi_style,
+            show_header, show_other, show_grid, radius)
+        _cache_put(_cal_cache, cache_key, layer)
+
+    _composite_layer(img, layer, (x0, y0), glow=0.0, opacity=opacity)
+
+
+def _render_calendar_layer(now, w, h, style, lang, week_start, color, accent,
+                           today_fg, weekend_rgb, muted_rgb, card_rgb,
+                           border_rgb, hi_style, show_header, show_other,
+                           show_grid, radius):
+    layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    first_wd = 0 if week_start == 'mon' else 6
+    cal = _pycal.Calendar(firstweekday=first_wd)
+    weeks = cal.monthdatescalendar(now.year, now.month)
+    # Keep consistent visual rhythm (5 or 6 rows)
+    nrows = len(weeks)
+
+    pad_x = int(round(w * (0.045 if style != 'minimal' else 0.02)))
+    pad_y = int(round(h * (0.045 if style != 'minimal' else 0.02)))
+
+    if style in ('card', 'editorial'):
+        cr = min(radius, min(w, h) // 4)
+        d.rounded_rectangle((1, 1, w - 2, h - 2), radius=cr,
+                            fill=rgba(card_rgb, 0.96),
+                            outline=rgba(border_rgb, 0.95), width=2)
+        # Subtle top edge highlight
+        if cr < w // 2:
+            d.line([(cr, 2), (w - cr, 2)],
+                   fill=rgba(blend_rgb(border_rgb, (255, 255, 255), 0.25), 0.45),
+                   width=1)
+
+    grid_x0 = pad_x
+    grid_x1 = w - pad_x
+    grid_y0 = pad_y
+    grid_y1 = h - pad_y
+
+    # Editorial wide split: left hero column + right calendar grid
+    if style == 'editorial' and w >= h * 1.25:
+        split_x = int(round(w * 0.30))
+        d.line([(split_x, pad_y), (split_x, h - pad_y)],
+               fill=rgba(border_rgb, 0.8), width=2)
+        cx_l = split_x * 0.5
+        f_mo = load_font('bold', max(48, int(round(h * 0.26))))
+        f_yr = load_font('cjk' if lang == 'zh' else 'mono_bold',
+                         max(24, int(round(h * 0.055))))
+        f_sub = load_font('cjk' if lang == 'zh' else 'bold',
+                          max(22, int(round(h * 0.05))))
+        mo_txt = '%02d' % now.month
+        d.text((cx_l, h * 0.30), mo_txt, font=f_mo, fill=rgba(accent, 1.0),
+               anchor='mm')
+        yr_label = '%d年' % now.year if lang == 'zh' else str(now.year)
+        d.text((cx_l, h * 0.54), yr_label, font=f_yr, fill=rgba(color, 0.9),
+               anchor='mm')
+        sub_label = (('%d月%d日 · %s' % (now.month, now.day, WEEK_CN[now.weekday()]))
+                     if lang == 'zh'
+                     else ('%s %d · %s' % (MONTH_EN[now.month], now.day,
+                                           WEEK_EN[now.weekday()])))
+        d.text((cx_l, h * 0.65), sub_label, font=f_sub,
+               fill=rgba(muted_rgb, 1.0), anchor='mm')
+        wk_txt = ('第 %d 周' % now.isocalendar()[1]) if lang == 'zh' else ('WEEK %d' % now.isocalendar()[1])
+        d.text((cx_l, h * 0.75), wk_txt, font=f_sub,
+               fill=rgba(muted_rgb, 0.8), anchor='mm')
+        grid_x0 = split_x + pad_x
+        show_header = False
+
+    # Optional top header inside the calendar widget
+    if show_header:
+        hdr_h = max(56, int(round(h * 0.13)))
+        hdr_cy = grid_y0 + hdr_h * 0.48
+        if lang == 'zh':
+            title = '%d年 %d月' % (now.year, now.month)
+            sub = '%s  ·  第%d周' % (MONTH_EN[now.month], now.isocalendar()[1])
+            f_title = load_font('cjk', max(26, int(round(hdr_h * 0.46))))
+            f_sub = load_font('cjk', max(18, int(round(hdr_h * 0.27))))
+        else:
+            title = '%s %d' % (MONTH_FULL_EN[now.month], now.year)
+            sub = 'W%02d' % now.isocalendar()[1]
+            f_title = load_font('bold', max(26, int(round(hdr_h * 0.44))))
+            f_sub = load_font('mono_bold', max(18, int(round(hdr_h * 0.28))))
+        d.text((grid_x0 + 8, hdr_cy), title, font=f_title,
+               fill=rgba(color, 1.0), anchor='lm')
+        d.text((grid_x1 - 8, hdr_cy), sub, font=f_sub,
+               fill=rgba(accent, 0.9), anchor='rm')
+        sep_y = grid_y0 + hdr_h
+        d.line([(grid_x0, sep_y), (grid_x1, sep_y)],
+               fill=rgba(border_rgb, 0.85), width=2)
+        grid_y0 = sep_y + max(10, int(round(h * 0.02)))
+
+    # Weekday header bar
+    grid_w = grid_x1 - grid_x0
+    col_w = grid_w / 7.0
+    wk_h = max(36, int(round((grid_y1 - grid_y0) * 0.11)))
+    wk_cy = grid_y0 + wk_h * 0.5
+    if lang == 'zh':
+        labels = list(WEEK_SHORT_CN)
+        f_wk = load_font('cjk', max(20, int(round(min(col_w * 0.34, wk_h * 0.50)))))
+    else:
+        labels = list(WEEK_EN)
+        f_wk = load_font('bold', max(16, int(round(min(col_w * 0.24, wk_h * 0.42)))))
+    if week_start == 'sun':
+        labels = [labels[-1]] + labels[:-1]
+
+    for col_i, lbl in enumerate(labels):
+        cx = grid_x0 + (col_i + 0.5) * col_w
+        # Determine if column is Saturday/Sunday
+        wd_num = (col_i + first_wd) % 7
+        is_wknd = wd_num in (5, 6)
+        c_lbl = weekend_rgb if is_wknd else muted_rgb
+        d.text((cx, wk_cy), lbl, font=f_wk, fill=rgba(c_lbl, 0.95), anchor='mm')
+
+    days_y0 = grid_y0 + wk_h + max(6, int(round(h * 0.01)))
+    d.line([(grid_x0, days_y0), (grid_x1, days_y0)],
+           fill=rgba(border_rgb, 0.55), width=1)
+
+    days_h = max(60, grid_y1 - days_y0)
+    row_h = days_h / float(nrows)
+    day_font_sz = max(20, int(round(min(col_w * 0.36, row_h * 0.42))))
+    f_day = load_font('sans', day_font_sz)
+    f_today = load_font('bold', day_font_sz)
+
+    for r_i, week in enumerate(weeks):
+        ry_top = days_y0 + r_i * row_h
+        cy = ry_top + row_h * 0.5
+        if show_grid and r_i > 0:
+            d.line([(grid_x0, ry_top), (grid_x1, ry_top)],
+                   fill=rgba(border_rgb, 0.38), width=1)
+        for c_i, dt in enumerate(week):
+            cx = grid_x0 + (c_i + 0.5) * col_w
+            in_month = (dt.month == now.month)
+            if not in_month and not show_other:
+                continue
+            is_today = (dt.year == now.year and dt.month == now.month
+                        and dt.day == now.day)
+            is_wknd = (dt.weekday() in (5, 6))
+
+            if is_today:
+                badge_r = min(col_w, row_h) * 0.37
+                if hi_style == 'circle':
+                    d.ellipse((cx - badge_r, cy - badge_r,
+                               cx + badge_r, cy + badge_r),
+                              fill=rgba(accent, 1.0))
+                    txt_c = today_fg
+                elif hi_style == 'pill':
+                    pw = col_w * 0.40
+                    ph = row_h * 0.36
+                    d.rounded_rectangle((cx - pw, cy - ph, cx + pw, cy + ph),
+                                        radius=min(pw, ph) * 0.55,
+                                        fill=rgba(accent, 1.0))
+                    txt_c = today_fg
+                else:  # ring
+                    bw = max(3, int(round(badge_r * 0.14)))
+                    d.ellipse((cx - badge_r, cy - badge_r,
+                               cx + badge_r, cy + badge_r),
+                              fill=rgba(accent, 0.14),
+                              outline=rgba(accent, 1.0), width=bw)
+                    txt_c = accent
+                d.text((cx, cy), str(dt.day), font=f_today,
+                       fill=rgba(txt_c, 1.0), anchor='mm')
+            else:
+                if not in_month:
+                    txt_c = muted_rgb
+                    alpha = 0.36
+                elif is_wknd:
+                    txt_c = weekend_rgb
+                    alpha = 0.92
+                else:
+                    txt_c = color
+                    alpha = 0.96
+                d.text((cx, cy), str(dt.day), font=f_day,
+                       fill=rgba(txt_c, alpha), anchor='mm')
+
+    return layer
+
+
+def _draw_page_indicator(img, count, active_idx):
+    """Draw subtle minimalist screen-indicator dots near bottom center."""
+    if count <= 1:
+        return
+    W, H = img.size
+    dot_d = 9
+    active_w = 30
+    gap = 14
+    total_w = (count - 1) * dot_d + active_w + (count - 1) * gap
+    pad = 12
+    layer = Image.new('RGBA', (total_w + pad * 2, dot_d + pad * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    x = pad
+    y = pad
+    for i in range(count):
+        if i == active_idx:
+            d.rounded_rectangle((x, y, x + active_w, y + dot_d),
+                                radius=dot_d // 2, fill=(235, 242, 255, 205))
+            x += active_w + gap
+        else:
+            d.ellipse((x, y, x + dot_d, y + dot_d), fill=(180, 195, 220, 72))
+            x += dot_d + gap
+    _paste_rgba(img, layer, int((W - total_w) / 2) - pad, H - 46 - pad)
+
+
+# ---------------------------------------------------------------------------
+# Unified element bounding box computation (shared by editor & check_layout)
+# ---------------------------------------------------------------------------
+
+def element_box(el, orientation, ctx=None):
+    """Return [x0, y0, w, h] for an element in logical canvas coordinates."""
+    W, H = L.canvas_size(orientation)
+    ctx = dict(ctx or {})
+    etype = el.get('type')
+
+    if etype == 'digits':
+        text = resolve_tokens(el.get('value', ''), ctx)
+        if not text:
+            return None
+        style = el.get('style', 'bevel')
+        maxw = el.get('max_width') or int(W * 0.90)
+        align = el.get('align', 'center')
+        gap_ratio = float(el.get('gap_ratio', 0.11) or 0.11)
+
+        if style == 'flip':
+            _, total, _, eff_h = _measure_flip(
+                text, el.get('height', 500), maxw, gap_ratio=gap_ratio)
+        elif style == 'minimal':
+            _, _, total, _, eff_h, _ = _measure_minimal_digits(
+                text, el.get('height', 400),
+                font_name=el.get('font', 'bold') or 'bold',
+                max_width=maxw, gap_ratio=gap_ratio)
+        else:
+            _, total, _, _, _, _, eff_h = digits_metrics(
+                text, el.get('height', 460), el.get('weight', 700), maxw,
+                style=style, gap_ratio=gap_ratio,
+                slant=float(el.get('slant', 0.0) or 0.0),
+                ghost=bool(el.get('ghost', True)))
+
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - total
+        else:
+            x0 = el['x'] - total * 0.5
+        return [float(x0), float(el['y']), float(total), float(eff_h)]
+
+    if etype == 'analog':
+        r = float(max(40, int(round(el.get('radius', 340)))))
+        return [float(el['x'] - r), float(el['y'] - r), r * 2.0, r * 2.0]
+
+    if etype == 'progress':
+        shape = el.get('shape', 'bar')
+        if shape == 'ring':
+            r = float(max(24, int(round(el.get('radius', 180)))))
+            return [float(el['x'] - r), float(el['y'] - r), r * 2.0, r * 2.0]
+        w = float(max(20, int(round(el.get('w', 640)))))
+        h = float(max(4, int(round(el.get('h', 8)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
+    if etype == 'calendar':
+        w = float(max(240, int(round(el.get('w', 920)))))
+        h = float(max(240, int(round(el.get('h', 960)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
+    if etype == 'text':
+        text = resolve_tokens(el.get('value', ''), ctx)
+        if not text:
+            return None
+        if el.get('uppercase'):
+            text = text.upper()
+        size = max(8, int(round(el.get('size', 48))))
+        f = load_font(el.get('font', 'sans'), size)
+        ls = float(el.get('letter_spacing', 0) or 0)
+        tw, th, _ = _measure_text_run(f, text, ls)
+        has_pill = bool((el.get('bg_color') or '').strip()
+                        or (el.get('border_color') or '').strip())
+        pad_x = int(round(el.get('pad_x', 26))) if has_pill else 0
+        pad_y = int(round(el.get('pad_y', 12))) if has_pill else 0
+        bw = tw + pad_x * 2
+        bh = th + pad_y * 2
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - bw
+        else:
+            x0 = el['x'] - bw * 0.5
+        return [float(x0), float(el['y'] - bh * 0.5), float(bw), float(bh)]
+
+    if etype == 'rect':
+        w = float(max(1, int(round(el.get('w', 800)))))
+        h = float(max(1, int(round(el.get('h', 4)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
+    return None
+
+
+def element_boxes(orientation, layout, ctx=None, screen_index=None):
+    """Compute bounding boxes for all visible elements in a screen section."""
+    _, scr, _ = L.get_screen(layout, screen_index)
+    sec = scr.get(orientation) or {}
+    out = []
+    for el in sec.get('elements', []):
+        if not el.get('visible', True):
+            continue
+        box = element_box(el, orientation, ctx)
+        if box:
+            out.append({'id': el.get('id'), 'type': el.get('type'), 'box': box})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Main render entry point & framebuffer helpers
+# ---------------------------------------------------------------------------
+
+def render(orientation, layout, ctx=None, screen_index=None):
+    """Render one orientation of one screen into a PIL RGB image."""
+    lay, scr, idx = L.get_screen(layout, screen_index)
+    sec = scr.get(orientation) or {}
     ctx = dict(ctx or {})
     W, H = L.canvas_size(orientation)
-    img = Image.new('RGB', (W, H),
-                    hex_to_rgb(sec.get('background'), (7, 9, 12)))
-    draw = ImageDraw.Draw(img)
+
+    bg_hex = sec.get('background', L.BG_DEFAULT)
+    bg_rgb = hex_to_rgb(bg_hex, (7, 9, 12))
+    img = render_background(
+        W, H, bg_hex,
+        style=sec.get('background_style', 'solid'),
+        bg_end_hex=sec.get('background_end'))
 
     for el in sec.get('elements', []):
-        color = hex_to_rgb(el.get('color'), (232, 240, 255))
-        value = resolve_tokens(el.get('value', ''), ctx)
+        if not el.get('visible', True):
+            continue
         etype = el.get('type')
         if etype == 'digits':
-            accent = hex_to_rgb(el.get('accent'), (255, 176, 74))
-            maxw = el.get('max_width', int(W * 0.92))
-            draw_digits(draw, value, el['x'], el['y'], el.get('height', 700),
-                        color, accent, el.get('weight', 700), maxw)
+            value = resolve_tokens(el.get('value', ''), ctx)
+            _draw_digits_element(img, el, value, W, ctx, bg_rgb)
+        elif etype == 'analog':
+            _draw_analog_element(img, el, ctx)
+        elif etype == 'progress':
+            _draw_progress_element(img, el, ctx)
+        elif etype == 'calendar':
+            _draw_calendar_element(img, el, ctx)
         elif etype == 'text':
-            align = el.get('align', 'center')
-            if align == 'center':
-                ax, anchor = el['x'], 'mm'
-            elif align == 'left':
-                ax, anchor = el['x'], 'lm'
-            else:
-                ax, anchor = el['x'], 'rm'
-            draw_text(draw, value, ax, el['y'], el.get('size', 48), color,
-                      align, el.get('font', 'sans'), anchor)
+            value = resolve_tokens(el.get('value', ''), ctx)
+            _draw_text_element(img, el, value)
         elif etype == 'rect':
-            w = el.get('w', 800)
-            h = el.get('h', 4)
-            x0 = el['x'] - (w // 2 if el.get('align', 'center') == 'center' else 0)
-            draw.rectangle([x0, el['y'], x0 + w, el['y'] + h], fill=color)
+            _draw_rect_element(img, el)
+
+    if lay.get('page_indicator', True) and len(lay['screens']) > 1:
+        _draw_page_indicator(img, len(lay['screens']), idx)
+
     return img
 
 
@@ -279,8 +2031,6 @@ def to_panel(img, rotation):
             return img.transpose(Image.ROTATE_270)
         if rotation == 3:
             return img.transpose(Image.ROTATE_90)
-        # portrait rotation applied to a landscape image: rotate it into the
-        # panel shape first, then flip
         base = img.transpose(Image.ROTATE_270)
         return base.transpose(Image.ROTATE_180) if rotation == 2 else base
     if rotation == 2:

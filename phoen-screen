@@ -122,9 +122,11 @@ def cmd_render(args):
     path = args.file or LOCAL_LAYOUT
     with open(path) as f:
         lay = L.normalize(json.load(f))
-    img = R.render(args.orientation, lay, {'battery': 76})
+    img = R.render(args.orientation, lay, {'battery': 76},
+                   screen_index=args.screen)
     img.save(args.out)
-    print('wrote %s (%dx%d)' % (args.out, img.size[0], img.size[1]))
+    print('wrote %s (%dx%d, screen %d)' % (
+        args.out, img.size[0], img.size[1], args.screen + 1))
     return 0
 
 
@@ -154,6 +156,8 @@ def main():
     p.add_argument('--file')
     p.add_argument('--orientation', default='portrait',
                    choices=['portrait', 'landscape'])
+    p.add_argument('--screen', type=int, default=0,
+                   help='0-based screen index')
     p.add_argument('--out', default='preview.png')
     p.set_defaults(fn=cmd_render)
 

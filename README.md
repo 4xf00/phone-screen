@@ -84,13 +84,16 @@ panel, so it reads upright when the phone is held sideways.
 
 | Type | Keys | Notes |
 |---|---|---|
-| `digits` | `value`, `x`, `y`, `height`, `color`, `accent`, `max_width` | seven-segment clock digits, centred on `x` |
-| `text` | `value`, `x`, `y`, `size`, `color`, `align`, `font` | `font` is `sans` / `bold` / `mono` / `cjk` |
-| `rect` | `x`, `y`, `w`, `h`, `color` | solid rectangle, used for divider rules |
+| `digits` | `style`, `value`, `x`, `y`, `height`, `color`, `accent`, `weight`, `max_width`, `colon_style`, `colon_blink`, `ghost`, `glow`, `slant`, `card_color`, `border_color` | 6 styles: `bevel` (chamfered 7-seg), `rounded` (pill LED), `flip` (Solari split-flap cards), `matrix` (5×7 LED dot matrix), `minimal` (typographic), `outline` (neon tube) |
+| `analog` | `style`, `x`, `y`, `radius`, `color`, `accent`, `face_color`, `border_color`, `show_seconds`, `show_numbers`, `smooth_sweep`, `glow` | 4 dial styles: `swiss` (Mondaine), `braun`, `chronograph`, `minimal` |
+| `progress` | `shape`, `source`, `x`, `y`, `w`, `h`, `radius`, `thickness`, `segments`, `color`, `track_color`, `glow` | `shape`: `bar` / `ring` / `dots`; `source`: `seconds` / `minutes` / `day` / `battery` |
+| `text` | `value`, `x`, `y`, `size`, `color`, `align`, `font`, `letter_spacing`, `bg_color`, `border_color`, `pad_x`, `pad_y`, `radius` | `font`: `sans` / `bold` / `mono` / `mono_bold` / `cjk`; supports pill badges & tracking |
+| `rect` | `x`, `y`, `w`, `h`, `radius`, `color`, `border_color`, `border_width`, `opacity` | solid or rounded rectangle / divider |
 
 ### Placeholders
 
-`{HH}` `{MM}` `{SS}` `{DATE}` `{TIME}` `{WEEK}` `{BATT}` `{BATT_ICON}`
+`{HH}` `{MM}` `{SS}` `{H12}` `{AMPM}` `{DATE}` `{DATE_CN}` `{YEAR}` `{MONTH_EN}`
+`{DAY}` `{TIME}` `{WEEK}` `{WEEK_EN}` `{BATT}` `{BATT_NUM}` `{BATT_ICON}`
 `{UPTIME}` — resolved on the device every frame, so the layout stays static.
 
 ## Hardware behaviour on the device
@@ -111,6 +114,7 @@ phone rather than of the design:
 | Path | Purpose |
 |---|---|
 | `renderer/layout.py` | layout schema, defaults, brightness curve |
+| `renderer/presets.py` | 8 curated portrait + landscape clock face themes |
 | `renderer/render.py` | the shared renderer (PIL) — preview and device |
 | `renderer/daemon.py` | the device service: fb0, rotation, backlight, power key |
 | `sync/server.py` | editor API: preview PNG + element boxes, sync, status |
@@ -124,8 +128,9 @@ phone rather than of the design:
 ## Checks
 
 ```bash
-python3 tools/check_layout.py      # geometry: overflow, centring, clipping
-python3 tools/test_rotation.py     # rotation mapping matches vince-clock
+python3 tools/check_layout.py            # geometry: overflow, centring, overlaps
+python3 tools/check_layout.py --presets  # validate all built-in clock themes
+python3 tools/test_rotation.py           # rotation mapping matches vince-clock
 ```
 
 `test_rotation.py` pins the panel rotation to the mapping of the original
