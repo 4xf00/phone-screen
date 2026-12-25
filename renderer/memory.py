@@ -1,4 +1,4 @@
-"""Lightweight Holographic-style local memory store for phoen-screen voice.
+"""Lightweight Holographic-style local memory store for phone-screen voice.
 
 Designed for ARM64 low-resource devices (vince / 2.7 GiB RAM, zero Docker,
 zero extra API cost):
@@ -36,7 +36,7 @@ except ImportError:
     HAS_NUMPY = False
 
 DEFAULT_DB_PATH = os.environ.get(
-    'PHOEN_MEMORY_DB', '/var/lib/phoen-voice-agent/memory.db'
+    'PHONE_MEMORY_DB', '/var/lib/phone-voice-agent/memory.db'
 )
 HRR_DIM = 512
 VALID_CATEGORIES = (

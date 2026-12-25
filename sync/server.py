@@ -1,4 +1,4 @@
-"""phoen-screen editor server.
+"""phone-screen editor server.
 
 Runs on the workstation. Serves the editor UI and APIs:
 
@@ -37,12 +37,12 @@ from renderer import presets as P         # noqa: E402
 from renderer import render as R          # noqa: E402
 from renderer import weather as WAPI      # noqa: E402
 
-DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
-REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
-                               '/etc/phoen-screen/layout.json')
-REMOTE_AGENTS = os.environ.get('PHOEN_REMOTE_AGENTS',
-                               '/etc/phoen-screen/agents.json')
-REMOTE_SERVICE = os.environ.get('PHOEN_REMOTE_SERVICE', 'phoen-screen')
+DEVICE = os.environ.get('PHONE_DEVICE', 'vince')
+REMOTE_LAYOUT = os.environ.get('PHONE_REMOTE_LAYOUT',
+                               '/etc/phone-screen/layout.json')
+REMOTE_AGENTS = os.environ.get('PHONE_REMOTE_AGENTS',
+                               '/etc/phone-screen/agents.json')
+REMOTE_SERVICE = os.environ.get('PHONE_REMOTE_SERVICE', 'phone-screen')
 LOCAL_LAYOUT = os.path.join(PROJECT, 'layouts', 'current.json')
 
 _thumb_cache = {}
@@ -62,7 +62,7 @@ def ssh_push_agents():
     snap = AAPI.collect_local()
     if not snap:
         return 1, '', 'no local Omarchy agent usage'
-    tmp = '/tmp/phoen-agents-push.json'
+    tmp = '/tmp/phone-agents-push.json'
     with open(tmp, 'w') as f:
         json.dump(snap, f, ensure_ascii=False, indent=2)
     rc, out, err = _run(
@@ -80,7 +80,7 @@ def ssh_push(layout):
     """Send the layout JSON (and latest agent snapshot) to the device."""
     ssh_push_agents()
     payload = json.dumps(layout, ensure_ascii=False, indent=2)
-    tmp = '/tmp/phoen-layout.json'
+    tmp = '/tmp/phone-layout.json'
     with open(tmp, 'w') as f:
         f.write(payload)
     rc, out, err = _run(
@@ -189,7 +189,7 @@ def element_boxes(orientation, layout, ctx=None, screen_index=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'phoen-screen'
+    server_version = 'phone-screen'
 
     def log_message(self, fmt, *args):
         sys.stderr.write('%s - %s\n' % (self.address_string(), fmt % args))
@@ -349,9 +349,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    port = int(os.environ.get('PHOEN_PORT', '8787'))
+    port = int(os.environ.get('PHONE_PORT', '8787'))
     srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
-    print('phoen-screen editor on http://127.0.0.1:%d' % port, flush=True)
+    print('phone-screen editor on http://127.0.0.1:%d' % port, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

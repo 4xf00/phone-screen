@@ -4,7 +4,7 @@ Description=Periodically sync Omarchy AI agent quotas to vince (hourly)
 [Timer]
 OnBootSec=1min
 OnUnitActiveSec=1h
-Unit=phoen-screen-agents.service
+Unit=phone-screen-agents.service
 
 [Install]
 WantedBy=timers.target

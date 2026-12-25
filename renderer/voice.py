@@ -1,4 +1,4 @@
-"""Gemini Live API voice assistant daemon for phoen-screen on vince.
+"""Gemini Live API voice assistant daemon for phone-screen on vince.
 
 Architecture (Option A: physical volume key trigger, 0% idle CPU):
   * Watches hardware Volume Up (KEY_VOLUMEUP=115) and Volume Down
@@ -12,8 +12,8 @@ Architecture (Option A: physical volume key trigger, 0% idle CPU):
   * Streams 16 kHz mono PCM from hw:0,1 (arecord) to Gemini Live API and
     plays 24 kHz mono PCM responses through bluealsa Bluetooth speaker
     (with automatic fallback to plughw:0,0 earpiece if BT is offline).
-  * Publishes live state & transcripts to /run/phoen-voice.json so
-    phoen-screen renders a floating Voice HUD overlay in real time.
+  * Publishes live state & transcripts to /run/phone-voice.json so
+    phone-screen renders a floating Voice HUD overlay in real time.
   * Supports Gemini Live Function Calling tools:
       - music_control (pause/resume/next/prev/volume/status)
       - music_play    (search NetEase Cloud Music via ncm-cli & play)
@@ -46,17 +46,17 @@ from renderer import memory as MEM
 from renderer import music as MAPI
 from renderer import weather as WAPI
 
-ENV_FILE = os.environ.get('PHOEN_GEMINI_ENV', '/etc/phoen-screen/gemini.env')
-VOICE_STATE_PATH = '/run/phoen-voice.json'
-SCREEN_CMD_PATH = '/run/phoen-screen-cmd.json'
-WAKE_KEYWORDS_PATH = '/run/phoen-wake-keywords.txt'
-ALARMS_PATH = '/etc/phoen-screen/alarms.json'
-DOUBAO_BIN = os.environ.get('PHOEN_DOUBAO_BIN', '/usr/local/bin/doubao')
-DOUBAO_WORKDIR = os.environ.get('PHOEN_DOUBAO_WORKDIR', '/var/lib/phoen-voice-agent')
+ENV_FILE = os.environ.get('PHONE_GEMINI_ENV', '/etc/phone-screen/gemini.env')
+VOICE_STATE_PATH = '/run/phone-voice.json'
+SCREEN_CMD_PATH = '/run/phone-screen-cmd.json'
+WAKE_KEYWORDS_PATH = '/run/phone-wake-keywords.txt'
+ALARMS_PATH = '/etc/phone-screen/alarms.json'
+DOUBAO_BIN = os.environ.get('PHONE_DOUBAO_BIN', '/usr/local/bin/doubao')
+DOUBAO_WORKDIR = os.environ.get('PHONE_DOUBAO_WORKDIR', '/var/lib/phone-voice-agent')
 DOUBAO_STATE_PATH = os.path.join(DOUBAO_WORKDIR, 'session.json')
-LAYOUT_PATH = os.environ.get('PHOEN_LAYOUT', '/etc/phoen-screen/layout.json')
+LAYOUT_PATH = os.environ.get('PHONE_LAYOUT', '/etc/phone-screen/layout.json')
 DEFAULT_KWS_MODEL_DIR = (
-    '/opt/phoen-voice-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01'
+    '/opt/phone-voice-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01'
 )
 DEFAULT_WAKE_WORDS = '小豆小豆'
 
@@ -459,7 +459,7 @@ def discover_live_model(api_key):
     """Query /v1beta/models to pick the best bidiGenerateContent model."""
     url = '%s?key=%s' % (MODELS_URL, api_key)
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'phoen-voice/1.0'})
+        req = urllib.request.Request(url, headers={'User-Agent': 'phone-voice/1.0'})
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode('utf-8'))
         live = []
@@ -1371,9 +1371,9 @@ class VoiceDaemon:
             return
         self.reload_config()
         if not self.api_key:
-            log('GEMINI_API_KEY not configured! Run: sudo phoen-voice-setup')
+            log('GEMINI_API_KEY not configured! Run: sudo phone-voice-setup')
             write_voice_state(True, 'error',
-                              error='未配置 Gemini Key，请运行 phoen-voice-setup')
+                              error='未配置 Gemini Key，请运行 phone-voice-setup')
             self.loop.create_task(self._clear_error_soon())
             return
         self.session_active.set()
@@ -2462,7 +2462,7 @@ class VoiceDaemon:
                 % (self.model or 'auto', self.voice_name, self.echo_guard,
                    bool(self.kws is not None)))
         else:
-            log('ready (waiting for API key — run: phoen-voice-setup)')
+            log('ready (waiting for API key — run: phone-voice-setup)')
 
         # Allow SIGUSR1 to toggle a voice session (handy for testing via SSH)
         self.loop.add_signal_handler(signal.SIGUSR1, self.toggle_session)

@@ -1,0 +1,19 @@
+[Unit]
+Description=phone-screen Gemini Live voice assistant for vince
+After=network-online.target bluetooth.service bluealsa.service phone-screen.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/local/lib/phone-screen
+Environment=PHONE_LAYOUT=/etc/phone-screen/layout.json
+Environment=PHONE_GEMINI_ENV=/etc/phone-screen/gemini.env
+EnvironmentFile=-/etc/phone-screen/gemini.env
+ExecStart=/opt/phone-voice-venv/bin/python -u /usr/local/lib/phone-screen/renderer/voice.py
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

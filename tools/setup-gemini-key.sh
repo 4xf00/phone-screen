@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Interactive Gemini Live API Key setup for phoen-screen on vince.
-# Safely stores key in /etc/phoen-screen/gemini.env (chmod 600),
+# Interactive Gemini Live API Key setup for phone-screen on vince.
+# Safely stores key in /etc/phone-screen/gemini.env (chmod 600),
 # verifies connectivity, auto-detects Live native-audio models,
-# and restarts phoen-voice.service.
+# and restarts phone-voice.service.
 
 set -euo pipefail
 
-ENV_FILE="/etc/phoen-screen/gemini.env"
+ENV_FILE="/etc/phone-screen/gemini.env"
 ENV_DIR="$(dirname "$ENV_FILE")"
 
 echo "=========================================="
-echo "  phoen-screen · Gemini Live 语音配置向导"
+echo "  phone-screen · Gemini Live 语音配置向导"
 echo "=========================================="
 echo ""
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "请以 root 运行（例如: sudo phoen-voice-setup）" >&2
+  echo "请以 root 运行（例如: sudo phone-voice-setup）" >&2
   exit 1
 fi
 
@@ -52,7 +52,7 @@ import json, os, sys, urllib.error, urllib.request
 key = os.environ["GEMINI_TEST_KEY"]
 url = "https://generativelanguage.googleapis.com/v1beta/models?key=" + key
 try:
-    req = urllib.request.Request(url, headers={"User-Agent": "phoen-voice-setup/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "phone-voice-setup/1.0"})
     with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 except urllib.error.HTTPError as e:
@@ -145,7 +145,7 @@ fi
 mkdir -p "$ENV_DIR"
 umask 077
 cat > "$ENV_FILE" <<EOF
-# phoen-screen Gemini Live configuration (root-only, chmod 600)
+# phone-screen Gemini Live configuration (root-only, chmod 600)
 GEMINI_API_KEY=${API_KEY}
 GEMINI_MODEL=${CHOSEN_MODEL}
 GEMINI_VOICE=${CHOSEN_VOICE}
@@ -161,13 +161,13 @@ EOF
 chmod 600 "$ENV_FILE"
 
 echo ""
-echo "6) 已安全写入 $ENV_FILE (权限 600)，正在启动 phoen-voice 服务..."
+echo "6) 已安全写入 $ENV_FILE (权限 600)，正在启动 phone-voice 服务..."
 systemctl daemon-reload
-systemctl enable phoen-voice >/dev/null 2>&1 || true
-systemctl restart phoen-voice
+systemctl enable phone-voice >/dev/null 2>&1 || true
+systemctl restart phone-voice
 sleep 1
 
-STATUS="$(systemctl is-active phoen-voice || true)"
+STATUS="$(systemctl is-active phone-voice || true)"
 echo "   服务状态: $STATUS"
 echo "   模型:     $CHOSEN_MODEL"
 echo "   音色:     $CHOSEN_VOICE"
@@ -176,8 +176,8 @@ echo ""
 if [ "$STATUS" = "active" ]; then
   echo "🎉 配置完成！现在可直接喊唤醒词（${CHOSEN_WAKE:-已关闭}）或按 vince 侧面【音量键】对话。"
   echo "   再次按音量键、说「再见」或静音 25 秒自动结束对话。"
-  echo "   查看实时日志: journalctl -u phoen-voice -f"
+  echo "   查看实时日志: journalctl -u phone-voice -f"
 else
-  echo "⚠️ 服务未正常启动，请运行: journalctl -u phoen-voice -n 30 --no-pager"
+  echo "⚠️ 服务未正常启动，请运行: journalctl -u phone-voice -n 30 --no-pager"
   exit 1
 fi

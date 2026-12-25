@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""phoen-screen command line.
+"""phone-screen command line.
 
-  phoen-screen serve       start the editor (http://127.0.0.1:8787)
-  phoen-screen sync        push layouts/current.json to the device
-  phoen-screen sync-agents push Omarchy agent quota snapshot to the device
-  phoen-screen status      show device service / brightness / light level
-  phoen-screen shot        capture the device framebuffer to a PNG
-  phoen-screen install     copy the renderer + service onto the device
-  phoen-screen render      render a layout locally to a PNG (no device needed)
+  phone-screen serve       start the editor (http://127.0.0.1:8787)
+  phone-screen sync        push layouts/current.json to the device
+  phone-screen sync-agents push Omarchy agent quota snapshot to the device
+  phone-screen status      show device service / brightness / light level
+  phone-screen shot        capture the device framebuffer to a PNG
+  phone-screen install     copy the renderer + service onto the device
+  phone-screen render      render a layout locally to a PNG (no device needed)
 """
 
 import argparse
@@ -20,15 +20,15 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
-REMOTE_DIR = os.environ.get('PHOEN_REMOTE_DIR', '/usr/local/lib/phoen-screen')
-REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
-                                '/etc/phoen-screen/layout.json')
-REMOTE_AGENTS = os.environ.get('PHOEN_REMOTE_AGENTS',
-                               '/etc/phoen-screen/agents.json')
-REMOTE_SERVICE = os.environ.get('PHOEN_REMOTE_SERVICE', 'phoen-screen')
+DEVICE = os.environ.get('PHONE_DEVICE', 'vince')
+REMOTE_DIR = os.environ.get('PHONE_REMOTE_DIR', '/usr/local/lib/phone-screen')
+REMOTE_LAYOUT = os.environ.get('PHONE_REMOTE_LAYOUT',
+                                '/etc/phone-screen/layout.json')
+REMOTE_AGENTS = os.environ.get('PHONE_REMOTE_AGENTS',
+                               '/etc/phone-screen/agents.json')
+REMOTE_SERVICE = os.environ.get('PHONE_REMOTE_SERVICE', 'phone-screen')
 LOCAL_LAYOUT = os.path.join(ROOT, 'layouts', 'current.json')
-AGENTS_HASH_CACHE = '/tmp/phoen-agents-last.sha256'
+AGENTS_HASH_CACHE = '/tmp/phone-agents-last.sha256'
 
 
 def sh(cmd, timeout=60):
@@ -39,8 +39,8 @@ def sh(cmd, timeout=60):
 
 def cmd_serve(args):
     port = args.port
-    os.environ['PHOEN_PORT'] = str(port)
-    os.environ.setdefault('PHOEN_DEVICE', DEVICE)
+    os.environ['PHONE_PORT'] = str(port)
+    os.environ.setdefault('PHONE_DEVICE', DEVICE)
     sys.path.insert(0, os.path.join(ROOT, 'sync'))
     import server
     server.main()
@@ -53,7 +53,7 @@ def cmd_sync(args):
         return 1
     with open(path) as f:
         payload = json.dumps(json.load(f), ensure_ascii=False, indent=2)
-    tmp = '/tmp/phoen-layout.json'
+    tmp = '/tmp/phone-layout.json'
     with open(tmp, 'w') as f:
         f.write(payload)
     rc, out, err = sh(
@@ -89,7 +89,7 @@ def cmd_sync_agents(args):
                 return 0
         except OSError:
             pass
-    tmp = '/tmp/phoen-agents.json'
+    tmp = '/tmp/phone-agents.json'
     with open(tmp, 'w') as f:
         json.dump(snap, f, ensure_ascii=False, indent=2)
     rc, out, err = sh(
@@ -152,16 +152,16 @@ def cmd_install(args):
         'scp -q -r %s %s:%s/' % (os.path.join(ROOT, 'assets'), DEVICE,
                                  REMOTE_DIR) + ' && ' +
         'scp -q %s %s:/etc/systemd/system/%s.service' % (
-            os.path.join(ROOT, 'systemd', 'phoen-screen.service'), DEVICE,
+            os.path.join(ROOT, 'systemd', 'phone-screen.service'), DEVICE,
             REMOTE_SERVICE) + ' && ' +
-        'scp -q %s %s:/etc/systemd/system/phoen-voice.service' % (
-            os.path.join(ROOT, 'systemd', 'phoen-voice.service'), DEVICE) + ' && ' +
-        'scp -q %s %s:/usr/local/bin/phoen-voice-setup' % (
+        'scp -q %s %s:/etc/systemd/system/phone-voice.service' % (
+            os.path.join(ROOT, 'systemd', 'phone-voice.service'), DEVICE) + ' && ' +
+        'scp -q %s %s:/usr/local/bin/phone-voice-setup' % (
             os.path.join(ROOT, 'tools', 'setup-gemini-key.sh'), DEVICE) + ' && ' +
-        'ssh %s "chmod +x /usr/local/bin/phoen-voice-setup && '
-        'systemctl daemon-reload && systemctl enable %s phoen-voice && '
-        'systemctl restart %s phoen-voice && '
-        'systemctl is-active %s phoen-voice"'
+        'ssh %s "chmod +x /usr/local/bin/phone-voice-setup && '
+        'systemctl daemon-reload && systemctl enable %s phone-voice && '
+        'systemctl restart %s phone-voice && '
+        'systemctl is-active %s phone-voice"'
         % (DEVICE, REMOTE_SERVICE, REMOTE_SERVICE, REMOTE_SERVICE)
     )
     rc, out, err = sh(cmd, timeout=120)
@@ -187,7 +187,7 @@ def cmd_render(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog='phoen-screen')
+    ap = argparse.ArgumentParser(prog='phone-screen')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p = sub.add_parser('serve', help='start the editor')

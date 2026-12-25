@@ -1,4 +1,4 @@
-"""phoen-screen device daemon.
+"""phone-screen device daemon.
 
 Runs on vince. Reads a layout JSON file, renders it to /dev/fb0 every
 second, and handles the hardware bits that belong to the device rather
@@ -42,10 +42,10 @@ from renderer import weather as WAPI
 
 FB = '/dev/fb0'
 STRIDE = 4352
-LAYOUT_PATH = os.environ.get('PHOEN_LAYOUT', '/etc/phoen-screen/layout.json')
-STATE_PATH = '/run/phoen-screen.json'
-VOICE_STATE_PATH = '/run/phoen-voice.json'
-SCREEN_CMD_PATH = '/run/phoen-screen-cmd.json'
+LAYOUT_PATH = os.environ.get('PHONE_LAYOUT', '/etc/phone-screen/layout.json')
+STATE_PATH = '/run/phone-screen.json'
+VOICE_STATE_PATH = '/run/phone-voice.json'
+SCREEN_CMD_PATH = '/run/phone-screen-cmd.json'
 
 SHIFT_RANGE = 28
 SHIFT_INTERVAL = float(os.environ.get('SHIFT_INTERVAL', '180'))
@@ -53,7 +53,7 @@ ACCEL_INTERVAL = 0.8
 BRIGHT_INTERVAL = 2.0
 EMA_ALPHA = 0.35
 TOUCH_DEBOUNCE = 0.25
-VERBOSE = os.environ.get('PHOEN_VERBOSE', '1') not in ('0', 'no', 'false')
+VERBOSE = os.environ.get('PHONE_VERBOSE', '1') not in ('0', 'no', 'false')
 
 
 def log(msg):

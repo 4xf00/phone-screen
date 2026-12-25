@@ -1,4 +1,4 @@
-"""Layout model for phoen-screen.
+"""Layout model for phone-screen.
 
 A layout is plain JSON so it can be edited in the browser, stored on the
 device and rendered identically by both sides.

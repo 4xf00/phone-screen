@@ -1,4 +1,4 @@
-/* phoen-screen studio editor (multi-screen + calendar + clock styles).
+/* phone-screen studio editor (multi-screen + calendar + clock styles).
  *
  * The preview image comes from POST /api/preview, rendered by the exact
  * renderer/render.py that runs on vince, so what you design here matches
@@ -7,7 +7,7 @@
 
 const SIZE = { portrait: [1080, 2160], landscape: [2160, 1080] };
 const SAFE_MARGIN = 28; // matches daemon.py SHIFT_RANGE
-const STORAGE_KEY = 'phoen-layout-v7';
+const STORAGE_KEY = 'phone-layout-v7';
 
 const SWATCHES_FG = [
   '#edf3ff', '#f4f6fa', '#ffb04a', '#ff8c42',
@@ -1668,7 +1668,7 @@ function renderCanvasProps() {
                           { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'phoen-screen-layout.json';
+    a.download = 'phone-screen-layout.json';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };

@@ -1,4 +1,4 @@
-"""Curated clock face presets for phoen-screen.
+"""Curated clock face presets for phone-screen.
 
 Each preset defines balanced, art-directed layouts for both portrait
 (1080x2160) and landscape (2160x1080) orientations.

@@ -1,10 +1,10 @@
-"""Omarchy AI agent subscription & prepaid balance collector for phoen-screen.
+"""Omarchy AI agent subscription & prepaid balance collector for phone-screen.
 
 Data flow:
   * On the Omarchy workstation: reads ~/.local/state/omarchy/agents/usage/*.json
     directly (updated automatically by Omarchy's Agents plugin).
   * On the phone (vince): reads the compact snapshot synced to
-    /etc/phoen-screen/agents.json (cached in memory by file mtime).
+    /etc/phone-screen/agents.json (cached in memory by file mtime).
 
 Zero external Python dependencies; safe offline fallback included.
 """
@@ -16,10 +16,10 @@ import os
 import time
 
 SNAPSHOT_PATH = os.environ.get(
-    'PHOEN_AGENTS_SNAPSHOT', '/etc/phoen-screen/agents.json')
+    'PHONE_AGENTS_SNAPSHOT', '/etc/phone-screen/agents.json')
 
 USAGE_DIR = os.environ.get(
-    'PHOEN_AGENTS_USAGE_DIR',
+    'PHONE_AGENTS_USAGE_DIR',
     os.path.join(
         os.environ.get('XDG_STATE_HOME', os.path.expanduser('~/.local/state')),
         'omarchy', 'agents', 'usage'))

@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync Omarchy AI agent quotas to phone-screen device (vince)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Work/phone-screen
+ExecStart=/usr/bin/python3 %h/Work/phone-screen/phone-screen sync-agents --quiet

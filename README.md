@@ -1,4 +1,4 @@
-# phoen-screen
+# phone-screen
 
 Design and run a multi-screen smart desk display & voice assistant on **vince**
 (Redmi 5 Plus / msm8953, Debian 13 aarch64), painting pixels straight into
@@ -6,9 +6,9 @@ Design and run a multi-screen smart desk display & voice assistant on **vince**
 
 ```
    ┌──────────────────┐   http://127.0.0.1:8787    ┌──────────────────────────────────┐
-   │  phoen-screen    │───────────────────────────▶│  vince                           │
-   │  editor (browser)│   JSON layout over ssh     │  phoen-screen.service → /dev/fb0 │
-   │  renders preview │                            │  phoen-voice.service (Gemini)    │
+   │  phone-screen    │───────────────────────────▶│  vince                           │
+   │  editor (browser)│   JSON layout over ssh     │  phone-screen.service → /dev/fb0 │
+   │  renders preview │                            │  phone-voice.service (Gemini)    │
    └──────────────────┘                            │    ├─ sherpa-onnx wake ("小豆小豆") │
          ▲                                         │    ├─ Holographic SQLite+HRR mem   │
          │  same renderer/render.py                │    ├─ ncm-cli + mpv (BT speaker)   │
@@ -22,17 +22,17 @@ pixel-for-pixel.
 
 ## Features
 
-### 5-Screen Smart Display (`phoen-screen.service`)
+### 5-Screen Smart Display (`phone-screen.service`)
 Tap the left half of the touchscreen to go to the previous screen, or the right
 half for the next screen (auto-returns to Screen 1 after 5 min idle).
 
 1. **主时钟 (Clock)** — Swiss Railway / Braun / Chronograph / Minimal analog dials, plus 6 digital styles (`bevel`, `rounded`, `flip`, `matrix`, `minimal`, `outline`), refreshed every minute or second depending on the layout.
 2. **日历 (Calendar)** — Card / minimal / editorial monthly calendar with Chinese & English support, daily midnight refresh.
 3. **天气 (Weather)** — Live temperature & 7-day forecast via Open-Meteo (zero API key), bespoke 2× vector icons, city search (`/api/geocode`), daily refresh.
-4. **AI 额度 (Omarchy Agents)** — Displays AI subscription quotas, reset countdowns, and prepaid balances synced from the workstation via `phoen-screen sync-agents` (hourly timer).
+4. **AI 额度 (Omarchy Agents)** — Displays AI subscription quotas, reset countdowns, and prepaid balances synced from the workstation via `phone-screen sync-agents` (hourly timer).
 5. **音乐 (Music Control)** — Interactive turntable UI controlling `ncm-cli` + `mpv` directly over Unix sockets (~6 ms latency). Supports **Play/Pause, Prev, Next, Volume −/+, and Progress Seek** via touch hit-testing while keeping left/right screen switching outside controls.
 
-### Gemini Live Voice Assistant (`phoen-voice.service`)
+### Gemini Live Voice Assistant (`phone-voice.service`)
 - **Dual trigger**:
   - Local offline Chinese wake word via **sherpa-onnx** (`小豆小豆`, configurable with automatic Mandarin tone-3 sandhi expansion).
   - Hardware **Volume Up / Down** button to start or stop a conversation anytime.
@@ -49,33 +49,33 @@ half for the next screen (auto-returns to Screen 1 after 5 min idle).
 ## Quick start
 
 ```bash
-cd ~/Work/phoen-screen
+cd ~/Work/phone-screen
 
-./phoen-screen install      # copy renderer, fonts, voice setup script & systemd units to vince
-./phoen-screen sync         # push layouts/current.json to vince
-./phoen-screen serve        # open editor at http://127.0.0.1:8787
+./phone-screen install      # copy renderer, fonts, voice setup script & systemd units to vince
+./phone-screen sync         # push layouts/current.json to vince
+./phone-screen serve        # open editor at http://127.0.0.1:8787
 ```
 
-Configure Gemini Live on the device (stored root-only in `/etc/phoen-screen/gemini.env`, `chmod 600`):
+Configure Gemini Live on the device (stored root-only in `/etc/phone-screen/gemini.env`, `chmod 600`):
 
 ```bash
 ssh vince
-phoen-voice-setup
+phone-voice-setup
 ```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `./phoen-screen serve` | start the browser editor & preview/sync API |
-| `./phoen-screen sync` | push `layouts/current.json` to `vince` and restart display service |
-| `./phoen-screen sync-agents` | push latest Omarchy agent quota snapshot to `vince` |
-| `./phoen-screen status` | show device service state, backlight level, ambient light |
-| `./phoen-screen shot` | capture live `/dev/fb0` framebuffer to a PNG |
-| `./phoen-screen render` | render a layout/screen locally to PNG (no device needed) |
-| `./phoen-screen install` | install renderer, assets, setup script, and systemd units on `vince` |
+| `./phone-screen serve` | start the browser editor & preview/sync API |
+| `./phone-screen sync` | push `layouts/current.json` to `vince` and restart display service |
+| `./phone-screen sync-agents` | push latest Omarchy agent quota snapshot to `vince` |
+| `./phone-screen status` | show device service state, backlight level, ambient light |
+| `./phone-screen shot` | capture live `/dev/fb0` framebuffer to a PNG |
+| `./phone-screen render` | render a layout/screen locally to PNG (no device needed) |
+| `./phone-screen install` | install renderer, assets, setup script, and systemd units on `vince` |
 
-Override the SSH host with `PHOEN_DEVICE=user@host`.
+Override the SSH host with `PHONE_DEVICE=user@host`.
 
 ## Hardware behaviour on the device
 
@@ -101,7 +101,7 @@ Override the SSH host with `PHOEN_DEVICE=user@host`.
 | `sync/server.py` | workstation editor HTTP API |
 | `editor/` | browser editor (plain HTML/CSS/JS, no build step) |
 | `layouts/current.json` | active 5-screen layout pushed to `vince` |
-| `systemd/` | `phoen-screen.service`, `phoen-voice.service`, `phoen-screen-agents.{service,timer}` |
+| `systemd/` | `phone-screen.service`, `phone-voice.service`, `phone-screen-agents.{service,timer}` |
 | `tools/setup-gemini-key.sh` | interactive Gemini API key, model, voice & wake word setup wizard |
 | `tools/check_layout.py` | check layouts/presets for overflow, centring, overlaps |
 | `tools/test_rotation.py` | verify forward & inverse coordinate rotation across all 4 orientations |

@@ -23,7 +23,7 @@ from . import music as MAPI
 from . import weather as WAPI
 
 FONT_DIR = os.environ.get(
-    'PHOEN_FONT_DIR',
+    'PHONE_FONT_DIR',
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                  'assets', 'fonts'))
 

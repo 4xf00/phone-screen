@@ -1,0 +1,18 @@
+[Unit]
+Description=phone-screen: designed clock/display for vince
+After=local-fs.target systemd-udevd.service
+Wants=systemd-udevd.service
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/local/lib/phone-screen
+Environment=PHONE_LAYOUT=/etc/phone-screen/layout.json
+Environment=PHONE_FONT_DIR=/usr/local/lib/phone-screen/assets/fonts
+ExecStart=/usr/bin/python3 -u /usr/local/lib/phone-screen/renderer/daemon.py
+Restart=always
+RestartSec=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

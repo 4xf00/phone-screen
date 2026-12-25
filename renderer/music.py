@@ -1,4 +1,4 @@
-"""NetEase Cloud Music (ncm-cli + mpv) local IPC client for phoen-screen.
+"""NetEase Cloud Music (ncm-cli + mpv) local IPC client for phone-screen.
 
 Zero external dependencies (stdlib only). Communicates directly with the
 Unix domain sockets managed by ``ncm-cli`` and ``mpv`` so state reads and
@@ -17,11 +17,11 @@ import subprocess
 import threading
 import time
 
-NCM_DIR = os.environ.get('PHOEN_NCM_DIR', '/root/.config/ncm-cli')
+NCM_DIR = os.environ.get('PHONE_NCM_DIR', '/root/.config/ncm-cli')
 DAEMON_SOCK = os.path.join(NCM_DIR, 'player-daemon.sock')
 MPV_SOCK = os.path.join(NCM_DIR, 'mpv.sock')
 QUEUE_PATH = os.path.join(NCM_DIR, 'queue.json')
-NCM_BIN = os.environ.get('PHOEN_NCM_BIN', '/usr/local/bin/ncm-cli')
+NCM_BIN = os.environ.get('PHONE_NCM_BIN', '/usr/local/bin/ncm-cli')
 
 _lock = threading.Lock()
 _version = 0

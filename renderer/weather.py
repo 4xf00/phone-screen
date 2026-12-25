@@ -1,4 +1,4 @@
-"""Zero-dependency weather fetcher & cache for phoen-screen.
+"""Zero-dependency weather fetcher & cache for phone-screen.
 
 Uses Open-Meteo (no API key required) with in-memory + disk caching and
 non-blocking background refresh so the device's 1Hz framebuffer loop never
@@ -16,8 +16,8 @@ import urllib.request
 CACHE_TTL = 900          # 15 minutes
 FAIL_BACKOFF = 120       # 2 minutes before retrying after a failure
 GEO_TTL = 86400          # 24 hours for IP geolocation cache
-CACHE_FILE = '/tmp/phoen-weather-cache.json'
-GEO_FILE = '/tmp/phoen-weather-geo.json'
+CACHE_FILE = '/tmp/phone-weather-cache.json'
+GEO_FILE = '/tmp/phone-weather-geo.json'
 
 DEFAULT_LOC = {'city': '上海', 'lat': 31.2304, 'lon': 121.4737}
 
@@ -74,7 +74,7 @@ def weather_meta(code, is_day=1, lang='zh'):
 
 def _http_json(url, timeout=6.0):
     req = urllib.request.Request(
-        url, headers={'User-Agent': 'phoen-screen/1.0'})
+        url, headers={'User-Agent': 'phone-screen/1.0'})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode('utf-8'))
 
