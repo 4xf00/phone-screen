@@ -17,6 +17,7 @@ import os
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from . import agents as AAPI
 from . import layout as L
 from . import weather as WAPI
 
@@ -31,6 +32,7 @@ _dial_cache = OrderedDict()
 _digits_cache = OrderedDict()
 _cal_cache = OrderedDict()
 _weather_cache = OrderedDict()
+_agents_cache = OrderedDict()
 _icon_cache = OrderedDict()
 _CACHE_MAX = 16
 
@@ -2352,6 +2354,387 @@ def _draw_weather_element(img, el, ctx):
     _composite_layer(img, layer, (x0, y0), glow=0.0, opacity=opacity)
 
 
+# ---------------------------------------------------------------------------
+# Omarchy AI Agent Subscription & Balance Dashboard Widget (cached)
+# ---------------------------------------------------------------------------
+
+def _quota_bar_color(used_pct, brand_c, ok_rgb, warn_rgb, alert_rgb):
+    if used_pct >= 0.80:
+        return alert_rgb
+    if used_pct >= 0.50:
+        return warn_rgb
+    return brand_c if brand_c else ok_rgb
+
+
+def _draw_sub_card(d, rect, sub, style, lang, show_mode, now, color,
+                   muted_rgb, card_rgb, border_rgb, ok_rgb, warn_rgb,
+                   alert_rgb, rad):
+    x0, y0, x1, y1 = rect
+    pw, ph = x1 - x0, y1 - y0
+    brand = AAPI.brand_rgb(sub.get('id'))
+    if style != 'minimal':
+        cr = min(rad, int(min(pw, ph) // 4))
+        d.rounded_rectangle((x0, y0, x1, y1), radius=cr,
+                            fill=rgba(card_rgb, 0.96),
+                            outline=rgba(border_rgb, 0.95), width=2)
+        # Subtle brand top accent strip
+        strip_w = min(140, max(56, int(pw * 0.16)))
+        d.rounded_rectangle((x0 + 24, y0, x0 + 24 + strip_w, y0 + 5),
+                            radius=2, fill=rgba(brand, 0.95))
+
+    pad_x = max(24, int(round(pw * 0.04)))
+    pad_y = max(18, int(round(ph * 0.08)))
+    limits = sub.get('limits') or []
+    nlim = max(1, len(limits))
+
+    # Card header row: brand dot + Name + Tier / Stale pill + Today tokens
+    hdr_h = max(44, min(68, int(round(ph * (0.22 if nlim <= 2 else 0.17)))))
+    hdr_cy = y0 + pad_y + hdr_h * 0.42
+    dot_r = max(7, int(round(hdr_h * 0.16)))
+    d.ellipse((x0 + pad_x, hdr_cy - dot_r,
+               x0 + pad_x + dot_r * 2, hdr_cy + dot_r),
+              fill=rgba(brand, 1.0))
+
+    f_name = load_font('bold', max(24, int(round(hdr_h * 0.58))))
+    f_badge = load_font('cjk' if lang == 'zh' else 'mono_bold',
+                        max(16, int(round(hdr_h * 0.34))))
+    name_txt = sub.get('name') or sub.get('id') or 'Agent'
+    nx = x0 + pad_x + dot_r * 2 + 14
+    d.text((nx, hdr_cy), name_txt, font=f_name, fill=rgba(color, 1.0), anchor='lm')
+
+    # Tier / Status pill next to name
+    name_w = f_name.getlength(name_txt)
+    pill_x = nx + name_w + 16
+    badges = []
+    if sub.get('tier'):
+        badges.append((sub['tier'], muted_rgb, blend_rgb(card_rgb, border_rgb, 0.6)))
+    if sub.get('stale'):
+        st_lbl = '已暂停' if lang == 'zh' else 'PAUSED'
+        badges.append((st_lbl, warn_rgb, blend_rgb(card_rgb, warn_rgb, 0.16)))
+    for btxt, bfg, bbg in badges:
+        bw = int(f_badge.getlength(btxt)) + 22
+        bh = max(26, int(round(hdr_h * 0.54)))
+        if pill_x + bw < x1 - pad_x - 120:
+            d.rounded_rectangle((pill_x, hdr_cy - bh * 0.5,
+                                 pill_x + bw, hdr_cy + bh * 0.5),
+                                radius=bh // 2, fill=rgba(bbg, 0.95))
+            d.text((pill_x + bw * 0.5, hdr_cy), btxt, font=f_badge,
+                   fill=rgba(bfg, 1.0), anchor='mm')
+            pill_x += bw + 10
+
+    # Right side of header: today's tokens / prompts if > 0
+    tt = int(sub.get('today_tokens') or 0)
+    tp = int(sub.get('today_prompts') or 0)
+    if tt > 0 or tp > 0:
+        right_str = '%s tok · %d%s' % (
+            AAPI.format_tokens(tt), tp, '次' if lang == 'zh' else 'p')
+        d.text((x1 - pad_x, hdr_cy), right_str, font=f_badge,
+               fill=rgba(muted_rgb, 0.95), anchor='rm')
+
+    # Limit rows
+    rows_y0 = y0 + pad_y + hdr_h + 6
+    rows_h = max(40, (y1 - pad_y) - rows_y0)
+    row_h = rows_h / float(nlim)
+    track_rgb = blend_rgb(card_rgb, border_rgb, 0.85)
+    bar_h = max(10, min(18, int(round(row_h * 0.17))))
+
+    f_lbl = load_font('cjk' if lang == 'zh' else 'sans',
+                      max(18, min(32, int(round(row_h * 0.28)))))
+    f_pct = load_font('mono_bold',
+                      max(20, min(36, int(round(row_h * 0.32)))))
+    f_rst = load_font('cjk' if lang == 'zh' else 'mono',
+                      max(15, min(26, int(round(row_h * 0.23)))))
+
+    for i, lim in enumerate(limits):
+        ry0 = rows_y0 + i * row_h
+        used = max(0.0, min(1.0, float(lim.get('percent', 0.0))))
+        disp = (1.0 - used) if show_mode == 'remaining' else used
+        pct_int = int(round(disp * 100))
+        bar_col = _quota_bar_color(used, brand, ok_rgb, warn_rgb, alert_rgb)
+
+        lbl_y = ry0 + row_h * 0.34
+        bar_y0 = ry0 + row_h * 0.64
+        bar_y1 = bar_y0 + bar_h
+
+        lbl = AAPI._short_limit_label(lim, lang=lang)
+        rst = AAPI.format_reset(lim.get('resets_at'), now=now, lang=lang)
+        d.text((x0 + pad_x, lbl_y), lbl, font=f_lbl,
+               fill=rgba(color, 0.94), anchor='lm')
+
+        pct_num = '%d%%' % pct_int
+        d.text((x1 - pad_x, lbl_y), pct_num, font=f_pct,
+               fill=rgba(bar_col, 1.0), anchor='rm')
+        pct_num_w = f_pct.getlength(pct_num)
+
+        if show_mode == 'remaining':
+            mode_tag = '剩' if lang == 'zh' else 'left'
+        else:
+            mode_tag = '已用' if lang == 'zh' else 'used'
+        tag_x = x1 - pad_x - pct_num_w - 8
+        d.text((tag_x, lbl_y), mode_tag, font=f_rst,
+               fill=rgba(bar_col, 0.85), anchor='rm')
+        tag_w = f_rst.getlength(mode_tag)
+
+        if rst:
+            d.text((tag_x - tag_w - 18, lbl_y), rst, font=f_rst,
+                   fill=rgba(muted_rgb, 0.9), anchor='rm')
+
+        # Crisp rounded progress bar
+        bw = pw - pad_x * 2
+        br = max(3, bar_h // 2)
+        d.rounded_rectangle((x0 + pad_x, bar_y0, x0 + pad_x + bw, bar_y1),
+                            radius=br, fill=rgba(track_rgb, 1.0))
+        fill_w = int(round(bw * disp))
+        if fill_w > 0:
+            fill_w = max(bar_h, min(bw, fill_w))
+            d.rounded_rectangle((x0 + pad_x, bar_y0, x0 + pad_x + fill_w, bar_y1),
+                                radius=br, fill=rgba(bar_col, 1.0))
+
+
+def _draw_balance_card(d, rect, bal, style, lang, color, muted_rgb, card_rgb,
+                       border_rgb, rad):
+    x0, y0, x1, y1 = rect
+    pw, ph = x1 - x0, y1 - y0
+    brand = AAPI.brand_rgb(bal.get('id'))
+    if style != 'minimal':
+        cr = min(rad, int(min(pw, ph) // 3))
+        d.rounded_rectangle((x0, y0, x1, y1), radius=cr,
+                            fill=rgba(card_rgb, 0.96),
+                            outline=rgba(border_rgb, 0.95), width=2)
+    pad_x = max(20, int(round(pw * 0.06)))
+    pad_y = max(14, int(round(ph * 0.14)))
+
+    f_name = load_font('bold', max(20, min(34, int(round(ph * 0.20)))))
+    f_sub = load_font('mono', max(14, min(24, int(round(ph * 0.13)))))
+    f_val = load_font('mono_bold', max(28, min(56, int(round(ph * 0.34)))))
+
+    dot_r = max(5, int(round(ph * 0.05)))
+    top_cy = y0 + pad_y + dot_r * 2
+    d.ellipse((x0 + pad_x, top_cy - dot_r,
+               x0 + pad_x + dot_r * 2, top_cy + dot_r),
+              fill=rgba(brand, 1.0))
+    d.text((x0 + pad_x + dot_r * 2 + 10, top_cy), bal.get('name', ''),
+           font=f_name, fill=rgba(color, 0.96), anchor='lm')
+    d.text((x1 - pad_x, top_cy), bal.get('currency', ''),
+           font=f_sub, fill=rgba(muted_rgb, 0.9), anchor='rm')
+
+    val_str = AAPI.format_currency(bal.get('remaining', 0.0), bal.get('currency', 'USD'))
+    val_cy = y0 + ph * 0.62
+    d.text((x0 + pad_x, val_cy), val_str, font=f_val,
+           fill=rgba(brand, 1.0), anchor='lm')
+
+    funded = float(bal.get('funded') or 0.0)
+    if funded > 0:
+        frac = max(0.0, min(1.0, float(bal.get('remaining', 0.0)) / funded))
+        bar_y = y1 - pad_y - 8
+        bw = pw - pad_x * 2
+        track_rgb = blend_rgb(card_rgb, border_rgb, 0.85)
+        d.rounded_rectangle((x0 + pad_x, bar_y, x0 + pad_x + bw, bar_y + 7),
+                            radius=3, fill=rgba(track_rgb, 1.0))
+        fw = max(7, int(round(bw * frac)))
+        d.rounded_rectangle((x0 + pad_x, bar_y, x0 + pad_x + fw, bar_y + 7),
+                            radius=3, fill=rgba(brand, 1.0))
+    else:
+        sub_lbl = '预付余额' if lang == 'zh' else 'PREPAID'
+        d.text((x1 - pad_x, val_cy + 4), sub_lbl, font=load_font('cjk' if lang == 'zh' else 'mono', max(14, int(round(ph * 0.13)))),
+               fill=rgba(muted_rgb, 0.85), anchor='rm')
+
+
+def _draw_agents_element(img, el, ctx):
+    now = ctx.get('now') or datetime.datetime.now()
+    w = max(360, int(round(el.get('w', 950))))
+    h = max(320, int(round(el.get('h', 1760))))
+    style = el.get('style', 'card')
+    show_mode = el.get('show_mode', 'used')
+    lang = el.get('lang', 'zh')
+    show_balances = bool(el.get('show_balances', True))
+    show_stale = bool(el.get('show_stale', True))
+    show_tokens = bool(el.get('show_tokens', True))
+    color = hex_to_rgb(el.get('color'), (237, 243, 255))
+    accent = hex_to_rgb(el.get('accent'), (79, 156, 249))
+    muted_rgb = hex_to_rgb(el.get('muted_color'), (124, 143, 168))
+    card_rgb = hex_to_rgb(el.get('card_color'), (14, 20, 32))
+    border_rgb = hex_to_rgb(el.get('border_color'), (31, 44, 66))
+    ok_rgb = hex_to_rgb(el.get('ok_color'), (79, 209, 165))
+    warn_rgb = hex_to_rgb(el.get('warn_color'), (255, 176, 74))
+    alert_rgb = hex_to_rgb(el.get('alert_color'), (255, 92, 108))
+    rad = max(0, int(round(el.get('radius', 28) or 0)))
+    opacity = float(el.get('opacity', 1.0))
+
+    align = el.get('align', 'center')
+    if align == 'left':
+        x0 = el['x']
+    elif align == 'right':
+        x0 = el['x'] - w
+    else:
+        x0 = el['x'] - w * 0.5
+    y0 = el['y']
+
+    snap = ctx.get('agents_override') or AAPI.get_agents_data(now=now)
+    # Cache per minute (for reset countdowns) + snapshot timestamp
+    minute_bucket = (now.year, now.month, now.day, now.hour, now.minute)
+    cache_key = (
+        snap.get('synced_at'), snap.get('demo'), minute_bucket,
+        len(snap.get('subscriptions') or []), len(snap.get('balances') or []),
+        w, h, style, show_mode, lang, show_balances, show_stale, show_tokens,
+        color, accent, muted_rgb, card_rgb, border_rgb, ok_rgb, warn_rgb,
+        alert_rgb, rad,
+    )
+    if cache_key in _agents_cache:
+        _agents_cache.move_to_end(cache_key)
+        layer = _agents_cache[cache_key]
+    else:
+        layer = _render_agents_layer(
+            snap, now, w, h, style, show_mode, lang, show_balances,
+            show_stale, show_tokens, color, accent, muted_rgb, card_rgb,
+            border_rgb, ok_rgb, warn_rgb, alert_rgb, rad)
+        _cache_put(_agents_cache, cache_key, layer)
+
+    _composite_layer(img, layer, (x0, y0), glow=0.0, opacity=opacity)
+
+
+def _render_agents_layer(snap, now, w, h, style, show_mode, lang,
+                         show_balances, show_stale, show_tokens, color,
+                         accent, muted_rgb, card_rgb, border_rgb, ok_rgb,
+                         warn_rgb, alert_rgb, rad):
+    layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    subs = list(snap.get('subscriptions') or [])
+    if not show_stale:
+        subs = [s for s in subs if not s.get('stale')]
+    bals = list(snap.get('balances') or []) if show_balances else []
+
+    # Top title bar
+    hdr_h = max(62, min(92, int(round(h * 0.072))))
+    hdr_cy = hdr_h * 0.45
+    f_title = load_font('cjk' if lang == 'zh' else 'bold',
+                        max(30, min(48, int(round(hdr_h * 0.56)))))
+    f_meta = load_font('cjk' if lang == 'zh' else 'mono',
+                       max(20, min(30, int(round(hdr_h * 0.34)))))
+    title_txt = 'AI 订阅额度' if lang == 'zh' else 'OMARCHY AGENTS'
+    d.text((8, hdr_cy), title_txt, font=f_title, fill=rgba(color, 1.0), anchor='lm')
+
+    # Right summary pill: today tokens + synced time
+    meta_parts = []
+    if show_tokens:
+        tt = int(snap.get('today_tokens') or 0)
+        tp = int(snap.get('today_prompts') or 0)
+        if tt > 0 or tp > 0:
+            meta_parts.append(('今日 %s · %d次' % (AAPI.format_tokens(tt), tp))
+                              if lang == 'zh'
+                              else ('TODAY %s · %dp' % (AAPI.format_tokens(tt), tp)))
+    if snap.get('demo'):
+        meta_parts.append('预览数据' if lang == 'zh' else 'PREVIEW')
+    elif snap.get('synced_at'):
+        tm = datetime.datetime.fromtimestamp(snap['synced_at']).strftime('%H:%M')
+        meta_parts.append(('同步 ' + tm) if lang == 'zh' else ('SYNC ' + tm))
+    if meta_parts:
+        d.text((w - 8, hdr_cy), '   ·   '.join(meta_parts), font=f_meta,
+               fill=rgba(muted_rgb, 0.95), anchor='rm')
+
+    body_y0 = hdr_h + 10
+    body_h = max(120, h - body_y0)
+    gap = max(18, int(round(min(w, h) * 0.024)))
+
+    if not subs and not bals:
+        f_emp = load_font('cjk' if lang == 'zh' else 'sans', 32)
+        msg = '暂无已登录的 Agent 订阅额度' if lang == 'zh' else 'No active agent quotas'
+        d.text((w * 0.5, body_y0 + body_h * 0.45), msg, font=f_emp,
+               fill=rgba(muted_rgb, 0.9), anchor='mm')
+        return layer
+
+    is_landscape = w >= h * 1.25
+
+    if not is_landscape:
+        # Portrait vertical layout: subscription cards weighted by limit count + balances row at bottom
+        bal_h = 0
+        if bals:
+            bal_h = max(140, min(200, int(round(body_h * 0.13))))
+        subs_h = body_h - (bal_h + gap if bals else 0)
+        if subs:
+            weights = [max(1, len(s.get('limits') or [])) + 0.75 for s in subs]
+            tot_w = sum(weights)
+            avail = max(80, subs_h - gap * (len(subs) - 1))
+            cy = body_y0
+            for s, wt in zip(subs, weights):
+                ch = int(round(avail * (wt / tot_w)))
+                _draw_sub_card(d, (1, cy, w - 2, cy + ch), s, style, lang,
+                               show_mode, now, color, muted_rgb, card_rgb,
+                               border_rgb, ok_rgb, warn_rgb, alert_rgb, rad)
+                cy += ch + gap
+        if bals:
+            by0 = body_y0 + body_h - bal_h
+            ncols = len(bals)
+            cw = (w - gap * (ncols - 1)) / float(ncols)
+            for i, b in enumerate(bals):
+                bx0 = int(round(i * (cw + gap)))
+                bx1 = int(round(bx0 + cw))
+                _draw_balance_card(d, (bx0 + 1, by0, bx1 - 1, h - 2), b,
+                                   style, lang, color, muted_rgb, card_rgb,
+                                   border_rgb, rad)
+    else:
+        # Landscape 2-column dashboard: balance weight cleanly across left & right columns
+        left_w = int(round((w - gap) * 0.54))
+        right_x0 = left_w + gap
+        right_w = w - right_x0
+
+        left_subs = []
+        right_subs = []
+        lw_sum = 0.0
+        rw_sum = 1.6 if bals else 0.0
+        for s in subs:
+            wt = max(1, len(s.get('limits') or [])) + 0.8
+            if lw_sum <= rw_sum or not left_subs:
+                left_subs.append((s, wt))
+                lw_sum += wt
+            else:
+                right_subs.append((s, wt))
+                rw_sum += wt
+
+        # Draw left column
+        if left_subs:
+            tot = sum(wt for _, wt in left_subs)
+            avail = max(80, body_h - gap * (len(left_subs) - 1))
+            cy = body_y0
+            for s, wt in left_subs:
+                ch = int(round(avail * (wt / tot)))
+                _draw_sub_card(d, (1, cy, left_w - 1, cy + ch), s, style,
+                               lang, show_mode, now, color, muted_rgb,
+                               card_rgb, border_rgb, ok_rgb, warn_rgb,
+                               alert_rgb, rad)
+                cy += ch + gap
+
+        # Draw right column (remaining subs + prepaid balance grid)
+        bal_h = 0
+        if bals:
+            bal_h = max(155, min(230, int(round(body_h * (0.34 if right_subs else 0.45)))))
+        r_subs_h = body_h - (bal_h + gap if bals else 0)
+        if right_subs:
+            tot = sum(wt for _, wt in right_subs)
+            avail = max(80, r_subs_h - gap * (len(right_subs) - 1))
+            cy = body_y0
+            for s, wt in right_subs:
+                ch = int(round(avail * (wt / tot)))
+                _draw_sub_card(d, (right_x0, cy, w - 2, cy + ch), s, style,
+                               lang, show_mode, now, color, muted_rgb,
+                               card_rgb, border_rgb, ok_rgb, warn_rgb,
+                               alert_rgb, rad)
+                cy += ch + gap
+        if bals:
+            by0 = body_y0 + body_h - bal_h
+            ncols = len(bals)
+            cw = (right_w - gap * (ncols - 1)) / float(ncols)
+            for i, b in enumerate(bals):
+                bx0 = int(round(right_x0 + i * (cw + gap)))
+                bx1 = int(round(bx0 + cw))
+                _draw_balance_card(d, (bx0, by0, bx1 - 1, h - 2), b, style,
+                                   lang, color, muted_rgb, card_rgb,
+                                   border_rgb, rad)
+
+    return layer
+
+
 def _draw_page_indicator(img, count, active_idx):
     """Draw subtle minimalist screen-indicator dots near bottom center."""
     if count <= 1:
@@ -2463,6 +2846,18 @@ def element_box(el, orientation, ctx=None):
             x0 = el['x'] - w * 0.5
         return [float(x0), float(el['y']), w, h]
 
+    if etype == 'agents':
+        w = float(max(360, int(round(el.get('w', 950)))))
+        h = float(max(320, int(round(el.get('h', 1760)))))
+        align = el.get('align', 'center')
+        if align == 'left':
+            x0 = el['x']
+        elif align == 'right':
+            x0 = el['x'] - w
+        else:
+            x0 = el['x'] - w * 0.5
+        return [float(x0), float(el['y']), w, h]
+
     if etype == 'text':
         text = resolve_tokens(el.get('value', ''), ctx)
         if not text:
@@ -2550,6 +2945,8 @@ def render(orientation, layout, ctx=None, screen_index=None):
             _draw_calendar_element(img, el, ctx)
         elif etype == 'weather':
             _draw_weather_element(img, el, ctx)
+        elif etype == 'agents':
+            _draw_agents_element(img, el, ctx)
         elif etype == 'text':
             value = resolve_tokens(el.get('value', ''), ctx)
             _draw_text_element(img, el, value)

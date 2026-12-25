@@ -466,6 +466,7 @@ button.danger:hover:not(:disabled) { border-color: var(--err); color: #fff; back
 .dot-tag.analog { background: #e63946; border-radius: 50%; }
 .dot-tag.calendar { background: #ff8c42; }
 .dot-tag.weather { background: #4ea8ff; }
+.dot-tag.agents { background: #ff6b8b; }
 .dot-tag.progress { background: #7ce0b3; }
 .dot-tag.text { background: #4f9cf9; }
 .dot-tag.rect { background: #9b8cff; }
@@ -499,6 +500,7 @@ button.danger:hover:not(:disabled) { border-color: var(--err); color: #fff; back
 #element-list .tag.analog { background: rgba(230,57,70,0.18); color: #ff7b86; }
 #element-list .tag.calendar { background: rgba(255,140,66,0.18); color: #ffa66b; }
 #element-list .tag.weather { background: rgba(78,168,255,0.18); color: #7ec4ff; }
+#element-list .tag.agents { background: rgba(255,107,139,0.18); color: #ff8fa8; }
 #element-list .tag.progress { background: rgba(124,224,179,0.16); color: #7ce0b3; }
 #element-list .tag.text { background: rgba(79,156,249,0.16); color: #82b8ff; }
 #element-list .tag.rect { background: rgba(155,140,255,0.16); color: #b5aaff; }

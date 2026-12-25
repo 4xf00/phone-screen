@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync Omarchy AI agent quotas to phoen-screen device (vince)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Work/phoen-screen
+ExecStart=/usr/bin/python3 %h/Work/phoen-screen/phoen-screen sync-agents --quiet

@@ -33,6 +33,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from renderer import agents as AAPI
 from renderer import layout as L
 from renderer import presets as P
 from renderer import render as R
@@ -356,6 +357,13 @@ def load_layout():
         return P.default_layout()
 
 
+def agents_mtime():
+    try:
+        return os.path.getmtime(AAPI.SNAPSHOT_PATH)
+    except OSError:
+        return 0
+
+
 def layout_mtime():
     try:
         return os.path.getmtime(LAYOUT_PATH)
@@ -457,6 +465,7 @@ def main():
     next_shift = time.time() + SHIFT_INTERVAL
     layout = load_layout()
     layout_stamp = layout_mtime()
+    agents_stamp = agents_mtime()
     screen_idx = layout.get('active_screen', 0) % max(1, len(layout['screens']))
     warmup_queue = [i for i in range(len(layout['screens'])) if i != screen_idx]
     write_state(screen_idx, layout, rot, bl.on, boosted=False)
@@ -464,6 +473,11 @@ def main():
 
     while True:
         now = time.time()
+
+        if agents_mtime() != agents_stamp:
+            agents_stamp = agents_mtime()
+            next_draw = 0.0
+            log('agents snapshot reloaded')
 
         if layout_mtime() != layout_stamp:
             layout = load_layout()

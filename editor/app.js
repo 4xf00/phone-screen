@@ -7,7 +7,7 @@
 
 const SIZE = { portrait: [1080, 2160], landscape: [2160, 1080] };
 const SAFE_MARGIN = 28; // matches daemon.py SHIFT_RANGE
-const STORAGE_KEY = 'phoen-layout-v4';
+const STORAGE_KEY = 'phoen-layout-v5';
 
 const SWATCHES_FG = [
   '#edf3ff', '#f4f6fa', '#ffb04a', '#ff8c42',
@@ -24,6 +24,7 @@ const TYPE_LABEL = {
   analog: '表盘',
   calendar: '日历',
   weather: '天气',
+  agents: '额度',
   progress: '进度',
   text: '文本',
   rect: '形状',
@@ -686,6 +687,9 @@ function layerSummary(el) {
     const m = WEATHER_MODE_OPTS.find(([k]) => k === el.mode);
     return `${el.auto_location ? '自动定位' : (el.city || '天气')} · ${m ? m[1] : ''}`;
   }
+  if (el.type === 'agents') {
+    return `Omarchy AI 额度 · ${el.show_mode === 'remaining' ? '剩余' : '已用'}`;
+  }
   if (el.type === 'progress') {
     const sh = PROGRESS_SHAPE_OPTS.find(([k]) => k === el.shape);
     const src = PROGRESS_SOURCE_OPTS.find(([k]) => k === el.source);
@@ -1327,6 +1331,70 @@ function renderProps() {
     c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
     propsEl.appendChild(c3);
 
+  } else if (el.type === 'agents') {
+    const c1 = card('Omarchy AI 额度设置');
+    c1.appendChild(chipGroup('百分比展示', el, 'show_mode',
+      [['used', '已用占比'], ['remaining', '剩余占比']], 2));
+    c1.appendChild(chipGroup('卡片风格', el, 'style',
+      [['card', '卡片质感'], ['minimal', '极简无框']], 2, true));
+    c1.appendChild(chipGroup('语言', el, 'lang',
+      [['zh', '中文'], ['en', 'English']], 2));
+    c1.appendChild(switchRow('显示预付余额 (DeepSeek等)', el, 'show_balances'));
+    c1.appendChild(switchRow('显示已暂停订阅 (如 Grok)', el, 'show_stale'));
+    c1.appendChild(switchRow('显示今日 Token 统计', el, 'show_tokens'));
+
+    const btnSyncAg = document.createElement('button');
+    btnSyncAg.type = 'button';
+    btnSyncAg.className = 'primary';
+    btnSyncAg.style.width = '100%';
+    btnSyncAg.style.marginTop = '8px';
+    btnSyncAg.textContent = '↻ 立即推送最新额度到 vince';
+    btnSyncAg.onclick = async () => {
+      btnSyncAg.disabled = true;
+      btnSyncAg.textContent = '推送中…';
+      try {
+        const r = await fetch('/api/sync-agents', { method: 'POST' });
+        const j = await r.json();
+        if (j.ok) showToast('已推送最新 Omarchy 额度到 vince', 'ok');
+        else showToast('推送失败: ' + (j.stderr || ''), 'err');
+      } catch (err) {
+        showToast('推送异常: ' + err.message, 'err');
+      }
+      btnSyncAg.disabled = false;
+      btnSyncAg.textContent = '↻ 立即推送最新额度到 vince';
+      refreshPreview();
+    };
+    c1.appendChild(btnSyncAg);
+    propsEl.appendChild(c1);
+
+    const c2 = card('位置与尺寸');
+    const xy = document.createElement('div');
+    xy.className = 'field row';
+    const ax = document.createElement('div');
+    ax.appendChild(field('X', numInput(el, 'x', 0, W)));
+    const ay = document.createElement('div');
+    ay.appendChild(field('Y', numInput(el, 'y', 0, H)));
+    xy.append(ax, ay);
+    c2.appendChild(xy);
+    c2.appendChild(sliderField('宽度 (px)', el, 'w', 380, W - 20, 10));
+    c2.appendChild(sliderField('高度 (px)', el, 'h', 320, H - 60, 10));
+    if (el.style !== 'minimal') {
+      c2.appendChild(sliderField('卡片圆角', el, 'radius', 0, 64, 2));
+    }
+    propsEl.appendChild(c2);
+
+    const c3 = card('状态与卡片配色');
+    c3.appendChild(colorField('主文字色', el, 'color', SWATCHES_FG));
+    c3.appendChild(colorField('弱化说明色', el, 'muted_color', SWATCHES_FG));
+    c3.appendChild(colorField('预警色 (≥50%)', el, 'warn_color', SWATCHES_FG));
+    c3.appendChild(colorField('告急色 (≥80%)', el, 'alert_color', SWATCHES_FG));
+    if (el.style !== 'minimal') {
+      c3.appendChild(colorField('卡片底色', el, 'card_color', SWATCHES_BG));
+      c3.appendChild(colorField('卡片边框', el, 'border_color', SWATCHES_BG));
+    }
+    c3.appendChild(sliderField('不透明度', el, 'opacity', 0.1, 1, 0.05));
+    propsEl.appendChild(c3);
+
   } else if (el.type === 'progress') {
     const c1 = card('进度样式与数据源');
     c1.appendChild(chipGroup('形态', el, 'shape', PROGRESS_SHAPE_OPTS, 3, true));
@@ -1693,7 +1761,7 @@ function startDrag(ev, el, origBox, scale) {
       } else if (el.type === 'analog') {
         el.radius = Math.round(Math.max(80, Math.min(540, origR + Math.max(dx, dy) * 0.6)));
         dragHud.textContent = `半径 ${el.radius}px`;
-      } else if (el.type === 'calendar' || el.type === 'weather') {
+      } else if (el.type === 'calendar' || el.type === 'weather' || el.type === 'agents') {
         el.w = Math.round(Math.max(320, Math.min(W - 20, origW + dx * 2)));
         el.h = Math.round(Math.max(260, Math.min(H - 40, origRectH + dy)));
         dragHud.textContent = `${TYPE_LABEL[el.type]} ${el.w} × ${el.h}`;
@@ -1824,6 +1892,19 @@ function addElement(type) {
       card_color: '#0d1522', border_color: '#1f2d44',
       bar_low_color: '#4ea8ff', bar_high_color: '#ffb04a',
       radius: 30, opacity: 1.0, visible: true,
+    };
+  } else if (type === 'agents') {
+    const isLand = state.orientation === 'landscape';
+    el = {
+      id, type: 'agents', style: 'card', show_mode: 'used',
+      x: Math.round(W / 2), y: isLand ? 56 : 220,
+      w: isLand ? 1980 : 950, h: isLand ? 865 : 1765,
+      lang: 'zh', align: 'center',
+      show_balances: true, show_stale: true, show_tokens: true,
+      color: '#edf3ff', accent: '#4f9cf9', muted_color: '#7c8fa8',
+      card_color: '#0e1420', border_color: '#1f2c42',
+      ok_color: '#4fd1a5', warn_color: '#ffb04a', alert_color: '#ff5c6c',
+      radius: 28, opacity: 1.0, visible: true,
     };
   } else if (type === 'progress') {
     el = {

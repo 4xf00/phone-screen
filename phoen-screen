@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """phoen-screen command line.
 
-  phoen-screen serve     start the editor (http://127.0.0.1:8787)
-  phoen-screen sync      push layouts/current.json to the device
-  phoen-screen status    show device service / brightness / light level
-  phoen-screen shot      capture the device framebuffer to a PNG
-  phoen-screen install   copy the renderer + service onto the device
-  phoen-screen render    render a layout locally to a PNG (no device needed)
+  phoen-screen serve       start the editor (http://127.0.0.1:8787)
+  phoen-screen sync        push layouts/current.json to the device
+  phoen-screen sync-agents push Omarchy agent quota snapshot to the device
+  phoen-screen status      show device service / brightness / light level
+  phoen-screen shot        capture the device framebuffer to a PNG
+  phoen-screen install     copy the renderer + service onto the device
+  phoen-screen render      render a layout locally to a PNG (no device needed)
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -22,8 +24,11 @@ DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
 REMOTE_DIR = os.environ.get('PHOEN_REMOTE_DIR', '/usr/local/lib/phoen-screen')
 REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
                                 '/etc/phoen-screen/layout.json')
+REMOTE_AGENTS = os.environ.get('PHOEN_REMOTE_AGENTS',
+                               '/etc/phoen-screen/agents.json')
 REMOTE_SERVICE = os.environ.get('PHOEN_REMOTE_SERVICE', 'phoen-screen')
 LOCAL_LAYOUT = os.path.join(ROOT, 'layouts', 'current.json')
+AGENTS_HASH_CACHE = '/tmp/phoen-agents-last.sha256'
 
 
 def sh(cmd, timeout=60):
@@ -61,6 +66,51 @@ def cmd_sync(args):
         print('synced -> %s (%s active)' % (DEVICE, out))
         return 0
     print('sync failed: %s %s' % (out, err), file=sys.stderr)
+    return 1
+
+
+def cmd_sync_agents(args):
+    """Push Omarchy agent quota snapshot to the device (skips if unchanged)."""
+    from renderer import agents as A
+    snap = A.collect_local()
+    if snap is None:
+        print('no Omarchy agent usage dir found', file=sys.stderr)
+        return 1
+    # Hash content ignoring synced_at so unchanged quotas avoid needless SSH
+    sig_obj = {k: v for k, v in snap.items() if k != 'synced_at'}
+    digest = hashlib.sha256(
+        json.dumps(sig_obj, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    if not getattr(args, 'force', False) and os.path.exists(AGENTS_HASH_CACHE):
+        try:
+            if open(AGENTS_HASH_CACHE).read().strip() == digest:
+                if not getattr(args, 'quiet', False):
+                    print('agents unchanged, skipped')
+                return 0
+        except OSError:
+            pass
+    tmp = '/tmp/phoen-agents.json'
+    with open(tmp, 'w') as f:
+        json.dump(snap, f, ensure_ascii=False, indent=2)
+    rc, out, err = sh(
+        'scp -q %s %s:%s && ssh %s "mkdir -p $(dirname %s) && mv %s %s"'
+        % (tmp, DEVICE, tmp, DEVICE, REMOTE_AGENTS, tmp, REMOTE_AGENTS),
+        timeout=30)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    if rc == 0:
+        try:
+            with open(AGENTS_HASH_CACHE, 'w') as f:
+                f.write(digest)
+        except OSError:
+            pass
+        if not getattr(args, 'quiet', False):
+            print('synced agents -> %s (%d subs, %d balances)' % (
+                DEVICE, len(snap['subscriptions']), len(snap['balances'])))
+        return 0
+    print('sync-agents failed: %s %s' % (out, err), file=sys.stderr)
     return 1
 
 
@@ -141,6 +191,12 @@ def main():
     p = sub.add_parser('sync', help='push the layout to the device')
     p.add_argument('--file')
     p.set_defaults(fn=cmd_sync)
+
+    p = sub.add_parser('sync-agents',
+                       help='push Omarchy agent quota snapshot to the device')
+    p.add_argument('--force', action='store_true')
+    p.add_argument('--quiet', action='store_true')
+    p.set_defaults(fn=cmd_sync_agents)
 
     p = sub.add_parser('status', help='device status')
     p.set_defaults(fn=cmd_status)

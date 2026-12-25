@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically sync Omarchy AI agent quotas to vince
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+Unit=phoen-screen-agents.service
+
+[Install]
+WantedBy=timers.target

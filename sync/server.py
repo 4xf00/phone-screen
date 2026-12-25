@@ -31,6 +31,7 @@ PROJECT = os.path.dirname(ROOT)
 EDITOR_DIR = os.path.join(PROJECT, 'editor')
 sys.path.insert(0, PROJECT)
 
+from renderer import agents as AAPI     # noqa: E402
 from renderer import layout as L          # noqa: E402
 from renderer import presets as P         # noqa: E402
 from renderer import render as R          # noqa: E402
@@ -39,6 +40,8 @@ from renderer import weather as WAPI      # noqa: E402
 DEVICE = os.environ.get('PHOEN_DEVICE', 'vince')
 REMOTE_LAYOUT = os.environ.get('PHOEN_REMOTE_LAYOUT',
                                '/etc/phoen-screen/layout.json')
+REMOTE_AGENTS = os.environ.get('PHOEN_REMOTE_AGENTS',
+                               '/etc/phoen-screen/agents.json')
 REMOTE_SERVICE = os.environ.get('PHOEN_REMOTE_SERVICE', 'phoen-screen')
 LOCAL_LAYOUT = os.path.join(PROJECT, 'layouts', 'current.json')
 
@@ -54,8 +57,28 @@ def _run(cmd, timeout=30):
         return 124, '', 'timeout'
 
 
+def ssh_push_agents():
+    """Push latest Omarchy agent quota snapshot to vince."""
+    snap = AAPI.collect_local()
+    if not snap:
+        return 1, '', 'no local Omarchy agent usage'
+    tmp = '/tmp/phoen-agents-push.json'
+    with open(tmp, 'w') as f:
+        json.dump(snap, f, ensure_ascii=False, indent=2)
+    rc, out, err = _run(
+        'scp -q %s %s:%s && ssh %s "mkdir -p $(dirname %s) && mv %s %s"'
+        % (tmp, DEVICE, tmp, DEVICE, REMOTE_AGENTS, tmp, REMOTE_AGENTS),
+        timeout=30)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return rc, out, err
+
+
 def ssh_push(layout):
-    """Send the layout JSON to the device and restart its service."""
+    """Send the layout JSON (and latest agent snapshot) to the device."""
+    ssh_push_agents()
     payload = json.dumps(layout, ensure_ascii=False, indent=2)
     tmp = '/tmp/phoen-layout.json'
     with open(tmp, 'w') as f:
@@ -224,6 +247,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == '/api/screen-templates':
             return self._send(200, json.dumps(P.SCREEN_TEMPLATES, ensure_ascii=False))
 
+        if parsed.path == '/api/agents':
+            snap = AAPI.get_agents_data()
+            return self._send(200, json.dumps(snap, ensure_ascii=False))
+
         if parsed.path == '/api/geocode':
             q = urllib.parse.parse_qs(parsed.query)
             name = (q.get('q') or [''])[0]
@@ -299,6 +326,11 @@ class Handler(BaseHTTPRequestHandler):
             with open(LOCAL_LAYOUT, 'w') as f:
                 json.dump(lay, f, ensure_ascii=False, indent=2)
             return self._send(200, json.dumps({'ok': True}))
+
+        if self.path == '/api/sync-agents':
+            rc, out, err = ssh_push_agents()
+            return self._send(200 if rc == 0 else 500,
+                              json.dumps({'ok': rc == 0, 'stderr': err}))
 
         if self.path == '/api/sync':
             try:

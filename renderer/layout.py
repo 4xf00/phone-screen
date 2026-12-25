@@ -34,6 +34,8 @@ CALENDAR_STYLES = ('card', 'minimal', 'editorial')
 CALENDAR_HIGHLIGHTS = ('circle', 'pill', 'ring')
 WEATHER_MODES = ('full', 'current', 'forecast')
 WEATHER_STYLES = ('card', 'minimal', 'glass')
+AGENTS_STYLES = ('card', 'minimal')
+AGENTS_SHOW_MODES = ('used', 'remaining')
 BG_STYLES = ('solid', 'linear', 'radial', 'vignette')
 
 # font hint -> ordered list of file names to try inside the font directory
@@ -165,6 +167,27 @@ def _norm_element(el, index):
         el.setdefault('bar_low_color', '#4ea8ff')
         el.setdefault('bar_high_color', '#ffb04a')
         el.setdefault('radius', 30)
+    elif etype == 'agents':
+        el.setdefault('style', 'card')
+        if el['style'] not in AGENTS_STYLES:
+            el['style'] = 'card'
+        el.setdefault('show_mode', 'used')
+        if el['show_mode'] not in AGENTS_SHOW_MODES:
+            el['show_mode'] = 'used'
+        el.setdefault('w', 950)
+        el.setdefault('h', 1760)
+        el.setdefault('lang', 'zh')
+        el.setdefault('show_balances', True)
+        el.setdefault('show_stale', True)
+        el.setdefault('show_tokens', True)
+        el.setdefault('accent', '#4f9cf9')
+        el.setdefault('muted_color', '#7c8fa8')
+        el.setdefault('card_color', '#0e1420')
+        el.setdefault('border_color', '#1f2c42')
+        el.setdefault('ok_color', '#4fd1a5')
+        el.setdefault('warn_color', '#ffb04a')
+        el.setdefault('alert_color', '#ff5c6c')
+        el.setdefault('radius', 28)
     elif etype == 'text':
         el.setdefault('size', 48)
         el.setdefault('letter_spacing', 0)
